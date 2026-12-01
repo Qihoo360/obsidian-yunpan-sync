@@ -5,6 +5,7 @@ import { formatBytes } from "../account/profile.js";
 import type { SyncTask } from "../storage/database.js";
 import { isSuccessfulSyncMessage, SYNC_UNCHANGED_MESSAGE } from "../sync/outcome.js";
 import { classifySyncError } from "../sync/error-guidance.js";
+import { WindowsPathError } from "../domain/paths.js";
 import { failedTaskPresentation, taskOperationLabel } from "./task-presentation.js";
 import { pageItems, renderPager } from "./list-page.js";
 import { TransferList } from "./transfer-list.js";
@@ -22,6 +23,7 @@ export interface SyncModalOwner {
   resumeSync(): void;
   hideSyncProgress(modal: SyncProgressModal): void;
   retryTask(id: string): Promise<void>;
+  openVaultPath(path: string): Promise<void>;
   removeFailedTask(id: string): Promise<void>;
   ignoreTask(id: string): Promise<void>;
   resolveSyncRestriction?(): Promise<void>;
@@ -201,9 +203,18 @@ export class SyncProgressModal extends Modal {
           attr: pathDisplayAttributes(failure.path) });
         detail.createDiv({ text: classifySyncError(failure.error).detail, cls: "setting-item-description" });
         if (failure.id) {
-          const retry = row.createEl("button", { text: "重新检测" });
+          const actions = row.createDiv({ cls: "yunpan-sync-modal-failure-actions" });
+          const retry = actions.createEl("button", { text: "重新检测" });
           retry.disabled = this.owner.isSyncing;
           retry.addEventListener("click", () => void this.owner.retryTask(failure.id!));
+          if (failure.source === "local" && failure.error instanceof WindowsPathError) {
+            const open = actions.createEl("button", { text: "打开此文件" });
+            open.disabled = this.owner.isSyncing;
+            open.addEventListener("click", () => {
+              this.hide();
+              void this.owner.openVaultPath(failure.path);
+            });
+          }
         }
       }
     }

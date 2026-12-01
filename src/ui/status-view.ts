@@ -3,6 +3,7 @@ import type { SyncConflict, SyncTask } from "../storage/database.js";
 import type { EngineStatus } from "../sync/engine.js";
 import { groupTransfers, overallTransferProgress, type FileTransferProgress } from "../sync/progress.js";
 import { classifySyncError } from "../sync/error-guidance.js";
+import { WindowsPathError } from "../domain/paths.js";
 import { sideStatusAction } from "./status-action.js";
 import { failedTaskPresentation } from "./task-presentation.js";
 import { pageItems, renderPager } from "./list-page.js";
@@ -183,9 +184,15 @@ export class YunpanStatusView extends ItemView {
         row.createDiv({ text: formatDisplayPath(failure.path), attr: pathDisplayAttributes(failure.path) });
         row.createDiv({ text: classifySyncError(failure.error).detail, cls: "yunpan-sync-profile-error" });
         if (failure.id) {
-          const retry = row.createEl("button", { text: "重新检测" });
+          const actions = row.createDiv({ cls: "yunpan-sync-side-failure-actions" });
+          const retry = actions.createEl("button", { text: "重新检测" });
           retry.disabled = this.owner.isSyncing;
           retry.addEventListener("click", () => void this.owner.retryTask(failure.id!));
+          if (failure.source === "local" && failure.error instanceof WindowsPathError) {
+            const open = actions.createEl("button", { text: "打开此文件" });
+            open.disabled = this.owner.isSyncing;
+            open.addEventListener("click", () => void this.owner.openVaultPath(failure.path));
+          }
         }
       }
     }

@@ -260,6 +260,28 @@ describe("excluded files and scan retry UI", () => {
     }
     root.all().find(el => el.text === "重新检测")!.listeners.get("click")!();
     expect(retryTask).toHaveBeenCalledExactlyOnceWith("scan:remote:42");
+    expect(root.all().some(el => el.text === "打开此文件")).toBe(false);
+  });
+  it.each(["modal", "sidebar"])("opens the local invalid-name file after the retry button in the %s", async surface => {
+    const fixture = harness();
+    const path = "@Inbox/含❗的笔记.md";
+    const retryTask = vi.fn(async () => undefined);
+    const hideSyncProgress = vi.fn();
+    const owner = Object.assign(fixture.owner, { app: {}, retryTask, hideSyncProgress, conflicts: [],
+      currentStatus: { phase: "error", message: "部分文件同步失败", queued: 0, failed: 1,
+        fileFailures: [{ id: `scan:local:${path}`, source: "local", path,
+          error: new WindowsPathError("emoji", "含❗的笔记.md", "文件名不能包含 emoji", ["❗"]) }] } });
+    const modal = surface === "modal" ? new SyncProgressModal(owner as never) : undefined;
+    if (modal) modal.onOpen(); else await fixture.view.onOpen();
+    const root = modal ? modal.contentEl as unknown as InstanceType<typeof Element> : fixture.root;
+    const actions = () => root.all().filter(el => el.tag === "button" && ["重新检测", "打开此文件"].includes(el.text));
+    expect(actions().map(el => el.text)).toEqual(["重新检测", "打开此文件"]);
+    expect(actions()[1]!.disabled).toBe(false);
+    actions()[1]!.listeners.get("click")!();
+    expect(owner.openVaultPath).toHaveBeenCalledExactlyOnceWith(path);
+    expect(retryTask).not.toHaveBeenCalled();
+    if (modal) expect(hideSyncProgress).toHaveBeenCalledExactlyOnceWith(modal);
+    else await fixture.view.onClose();
   });
 });
 

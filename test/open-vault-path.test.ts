@@ -66,9 +66,9 @@ async function settle() { for (let i = 0; i < 8; i++) await Promise.resolve(); }
 beforeEach(() => { elements.length = 0; notices.length = 0; modals.length = 0; });
 
 describe("openVaultPath", () => {
-  it("continues opening an indexed file using Obsidian", async () => {
+  it.each(["notes/hello.md", "notes/❗.md", "notes/bad:name.md"])("opens an indexed file at %s using Obsidian", async path => {
     const { app, open, openFile, openLinkText, adapter } = harness();
-    const file = { path: "notes/hello.md" };
+    const file = { path };
     app.vault.getFileByPath.mockReturnValue(file);
     await open(file.path);
     expect(openFile).toHaveBeenCalledWith(file);
@@ -174,7 +174,7 @@ describe("openVaultPath", () => {
     if (operation === "stat") expect(adapter.readBinary).not.toHaveBeenCalled();
   });
 
-  it.each(["", "/etc/passwd", "C:\\Users\\test.txt", "../outside.txt", ".hidden/../outside.txt", "a/./b", "a//b", "a\u0000b"])(
+  it.each(["", "/etc/passwd", "C:\\Users\\test.txt", "C:relative.txt", "../outside.txt", ".hidden/../outside.txt", "a/./b", "a//b", "a\u0000b"])(
     "rejects paths outside the relative-file contract: %j", async path => {
       const { open, app, adapter, openLinkText } = harness();
       await open(path);

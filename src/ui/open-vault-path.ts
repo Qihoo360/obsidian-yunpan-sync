@@ -7,7 +7,8 @@ function relativeFilePath(path: string): string | undefined {
   const normalized = path.replaceAll("\\", "/");
   const parts = normalized.split("/");
   // Only vault-relative segments; never pass absolute paths or traversal to the adapter.
-  if (/[\x00-\x1f:]/.test(normalized) || parts.some(part => !part || part === "." || part === "..")) return;
+  if (/[\x00-\x1f]/.test(normalized) || /^[a-z]:/i.test(normalized) ||
+    parts.some(part => !part || part === "." || part === "..")) return;
   return normalized;
 }
 
