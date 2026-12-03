@@ -25,6 +25,7 @@ import {
   type AccountProfile,
 } from "./account/profile.js";
 import { OpenApiClient, OpenApiError, type HttpRequest } from "./net/openapi-client.js";
+import { createDeviceContext } from "./net/device-context.js";
 import { DEFAULT_SETTINGS, ensureDeviceId, normalizeSettings, pollIntervalMs,
   normalizeScheduledInterval, MIN_SCHEDULED_INTERVAL_MINUTES, MAX_SCHEDULED_INTERVAL_MINUTES,
   validFileSizeRange,
@@ -59,17 +60,14 @@ import { dismissKeyboardOnBlankTap } from "./ui/dismiss-keyboard.js";
 import { renderFailedRecordAction } from "./ui/failed-record-action.js";
 import { RequestScheduler } from "./net/request-scheduler.js";
 import { DownloadCache, discardDownloads } from "./transfer/download-cache.js";
-import { RadarAnalytics, RADAR_CLIENT_CHANNEL, type RadarContext } from "./analytics/radar.js";
-import { syncAnalyticsAttributes, syncAnalyticsType, type SyncAnalyticsType } from "./analytics/events.js";
 
 const INITIAL_SYNC_DELAY_MS = 1500;
 const FILE_EVENT_DEBOUNCE_MS = 10_000;
 
 function messageOf(error: unknown): string { return error instanceof Error ? error.message : String(error); }
 
-interface SyncAnalyticsRun {
+interface SyncRun {
   engine: SyncEngine | undefined;
-  syncType: SyncAnalyticsType;
 }
 
 export default class YunpanSyncPlugin extends Plugin {
@@ -104,15 +102,14 @@ export default class YunpanSyncPlugin extends Plugin {
   private uiTimer?: ReturnType<typeof setTimeout>;
   private lastUiRender = 0;
   private readonly dismissedInitialConfirmations = new WeakSet<SyncEngine>();
-  private analytics?: RadarAnalytics;
   private taskPreview?: SyncTaskPreviewModal;
   private pauseTransition: Promise<void> = Promise.resolve();
   private pauseGeneration = 0;
   private stoppingRequested = false;
   private directoryChoice?: Promise<boolean>;
   private directoryModal?: RemoteDirectoryModal;
-  private syncStarting?: SyncAnalyticsRun;
-  private activeAnalyticsRun?: SyncAnalyticsRun;
+  private syncStarting?: SyncRun;
+  private activeSyncRun?: SyncRun;
   private readonly syncRuns = new Set<object>();
   private interruptionGeneration = 0;
   private recoveryRequest?: { engine: SyncEngine; api: OpenApiClient | undefined; pauseGeneration: number; interruptionGeneration: number };
@@ -122,7 +119,7 @@ export default class YunpanSyncPlugin extends Plugin {
   readonly mobileLoginPreparation = new MobileLoginPreparation(async (signal, progress) => {
     const { MobileOAuth } = await import("./auth/oauth-mobile.js");
     if (signal.aborted) throw loginCancelledError();
-    return new MobileOAuth(this.settings.environment, this.settings.openapiBaseUrl, progress, signal).prepare();
+    return new MobileOAuth(this.settings.environment, this.settings.openapiBaseUrl, progress, signal, this.deviceContext()).prepare();
   }, () => this.settingTab?.renderLogin());
 
   async onload(): Promise<void> {
@@ -133,7 +130,6 @@ export default class YunpanSyncPlugin extends Plugin {
     const persisted = await this.loadData() as Partial<PluginSettings> | null | undefined;
     this.settings = normalizeSettings(persisted, this.isMobileDevice);
     const createdDeviceId = ensureDeviceId(this.settings);
-    const telemetryEnabled = !(typeof process !== "undefined" && process.env.NODE_ENV === "test");
     this.secrets = new SecretStore(this.app.secretStorage);
     // Obsidian removes plugin settings on uninstall but retains Secret Storage.
     // Clear orphaned authorization only on a fresh install, not on every unload.
@@ -147,11 +143,10 @@ export default class YunpanSyncPlugin extends Plugin {
     this.authRefresh = new AuthRefreshCoordinator(
       () => this.secrets.getAuth(),
       (auth) => this.secrets.setAuth(auth),
-      (oauthCode) => exchangeOAuthCode(this.settings.openapiBaseUrl, oauthCode),
+      (oauthCode) => exchangeOAuthCode(this.settings.openapiBaseUrl, oauthCode, { ...this.deviceContext(), authAction: "refresh" }),
     );
     const pluginDir = this.manifest.dir;
     if (!pluginDir) throw new Error("Plugin directory is unavailable");
-    this.analytics = new RadarAnalytics(() => this.radarContext(), undefined, telemetryEnabled);
     this.persistence = await DatabasePersistence.open(this.app.vault.adapter, normalizePath(pluginDir));
     if (requiresProductionReset(persisted)) {
       this.secrets.clearAuth();
@@ -194,13 +189,10 @@ export default class YunpanSyncPlugin extends Plugin {
     await this.configureEngine();
     this.configureSchedule();
     this.renderStatus();
-    void this.reportPluginStart();
-    if (persisted == null) void this.analytics.track("obPlugin_install");
   }
 
   async onunload(): Promise<void> {
     this.unloading = true;
-    this.analytics?.dispose();
     this.directoryModal?.close();
     this.taskPreview?.cancel();
     if (this.uiTimer) { clearTimeout(this.uiTimer); this.uiTimer = undefined; }
@@ -237,51 +229,8 @@ export default class YunpanSyncPlugin extends Plugin {
     return this.status.phase === "login" ? this.mobileAuthorizationUrl : undefined;
   }
 
-  private radarContext(): RadarContext {
-    const profile = this.accountProfile;
-    const auth = this.auth;
-    const platform = Platform.isIosApp ? "ios" : Platform.isAndroidApp ? "android"
-      : Platform.isMacOS ? "macos" : Platform.isWin ? "windows" : Platform.isLinux ? "linux" : "unknown";
-    return {
-      appName: this.manifest.name,
-      appVersion: this.manifest.version,
-      deviceId: this.settings.deviceId,
-      deviceName: this.settings.deviceName,
-      os: platform,
-      common: {
-        eid: profile?.eid,
-        qid: auth?.qid,
-        curPkg: profile?.packageId,
-        vipStatus: profile ? String(profile.isVip) : "false",
-        registerSrc: profile?.registerSrc,
-        channel: profile?.channel,
-        subchannel: profile?.subchannel,
-        channelType: profile?.channelType,
-        clientChannel: RADAR_CLIENT_CHANNEL,
-        devName: this.settings.deviceName,
-        devID: this.settings.deviceId,
-      },
-    };
-  }
-
-  private async reportPluginStart(): Promise<void> {
-    if (this.auth) await this.refreshAccountProfile(false);
-    const usedSpace = this.auth
-      ? String(Math.round(((this.accountProfile?.usedBytes ?? 0) / (1024 * 1024)) * 100) / 100)
-      : "logout";
-    await this.analytics?.track("obPlugin_start", { ifLogin: String(Boolean(this.auth)), usedSpace });
-  }
-
-  trackLoginClick(): void { void this.analytics?.track("obPlugin_login_click"); }
-
-  trackAnalytics(key: string, seg?: Record<string, string | number>): void {
-    void this.analytics?.track(key, seg);
-  }
-
-  private async reportLoginSuccess(): Promise<void> {
-    await this.refreshAccountProfile(false);
-    const usedSpace = String(Math.round(((this.accountProfile?.usedBytes ?? 0) / (1024 * 1024)) * 100) / 100);
-    void this.analytics?.track("obPlugin_login_success", { usedSpace });
+  private deviceContext() {
+    return createDeviceContext(this.settings);
   }
 
   prepareMobileLogin(retry = false): Promise<void> {
@@ -298,7 +247,6 @@ export default class YunpanSyncPlugin extends Plugin {
     }
     if (this.status.phase === "login") void this.relogin();
     else void this.login();
-    this.trackLoginClick();
     return this.pendingAuthorizationUrl === url;
   }
 
@@ -377,7 +325,7 @@ export default class YunpanSyncPlugin extends Plugin {
       } else {
         const { DesktopOAuth } = await import("./auth/oauth-desktop.js");
         if (!current()) return;
-        const oauth = new DesktopOAuth(this.settings.environment, this.settings.openapiBaseUrl);
+        const oauth = new DesktopOAuth(this.settings.environment, this.settings.openapiBaseUrl, this.deviceContext());
         const preparedDesktop = await oauth.prepare(attempt.signal);
         if (!current()) return;
         this.secrets.setPendingOAuth(preparedDesktop.pending);
@@ -422,7 +370,6 @@ export default class YunpanSyncPlugin extends Plugin {
       this.settingTab?.refresh();
       this.scheduleInitialSync();
       new Notice("360AI 云盘登录成功");
-      await this.reportLoginSuccess();
     } catch (error) {
       if (!current()) return;
       this.updateStatus({ phase: "error", message: messageOf(error), queued: 0, failed: 0, lastError: messageOf(error) });
@@ -488,11 +435,11 @@ export default class YunpanSyncPlugin extends Plugin {
       let auth: CloudAuth;
       if (pending.flow === "desktop") {
         const { DesktopOAuth } = await import("./auth/oauth-desktop.js");
-        auth = await new DesktopOAuth(this.settings.environment, this.settings.openapiBaseUrl)
+        auth = await new DesktopOAuth(this.settings.environment, this.settings.openapiBaseUrl, this.deviceContext())
           .complete(params, pending as import("./auth/oauth-desktop.js").DesktopPendingOAuth, attempt?.signal);
       } else {
         const { MobileOAuth } = await import("./auth/oauth-mobile.js");
-        auth = await new MobileOAuth(this.settings.environment, this.settings.openapiBaseUrl, undefined, attempt?.signal).complete(params, pending);
+        auth = await new MobileOAuth(this.settings.environment, this.settings.openapiBaseUrl, undefined, attempt?.signal, this.deviceContext()).complete(params, pending);
       }
       if (!current()) return;
       if (waiter) {
@@ -510,7 +457,6 @@ export default class YunpanSyncPlugin extends Plugin {
         new Notice("360AI 云盘登录成功");
         this.settingTab?.refresh();
         this.scheduleInitialSync();
-        await this.reportLoginSuccess();
       }
     } catch (error) {
       if (!current()) return;
@@ -548,28 +494,26 @@ export default class YunpanSyncPlugin extends Plugin {
   }
 
   async syncNow(rebuild = false, interactive = true, live = false): Promise<void> {
-    const existing = this.syncStarting ?? (this.engine?.isRunning() ? this.activeAnalyticsRun : undefined);
+    const existing = this.syncStarting ?? (this.engine?.isRunning() ? this.activeSyncRun : undefined);
     if (existing) {
-      // A user request joins the active run, including its asynchronous
-      // preflight. Read this mutable source when reporting the final result.
-      if (interactive && existing.engine === this.engine) existing.syncType = "manual";
+      // Join the active run, including its asynchronous preflight.
       return;
     }
-    const start: SyncAnalyticsRun = { engine: this.engine, syncType: syncAnalyticsType(this.settings.mode, interactive) };
+    const start: SyncRun = { engine: this.engine };
     this.syncStarting = start;
-    this.activeAnalyticsRun = start;
+    this.activeSyncRun = start;
     this.syncRuns.add(start);
     try { await this.startSync(rebuild, interactive, start, live); }
     finally {
       if (this.syncStarting === start) this.syncStarting = undefined;
-      if (this.activeAnalyticsRun === start) this.activeAnalyticsRun = undefined;
+      if (this.activeSyncRun === start) this.activeSyncRun = undefined;
       this.syncRuns.delete(start);
       if (interactive || live || this.status.phase === "error" || this.status.phase === "paused") this.scheduleUi(true);
       void this.drainAutomaticResume();
     }
   }
 
-  private async startSync(rebuild: boolean, interactive: boolean, start: SyncAnalyticsRun, live = false): Promise<void> {
+  private async startSync(rebuild: boolean, interactive: boolean, start: SyncRun, live = false): Promise<void> {
     const interruptionGeneration = this.interruptionGeneration;
     if (this.unloading || this.isMobileBackgrounded || this.engine?.isRunning()) return;
     if (this.removingFailure) {
@@ -648,8 +592,7 @@ export default class YunpanSyncPlugin extends Plugin {
       // synchronize takes ownership synchronously; a later resume may start as
       // soon as this engine becomes idle, even while this call saves its UI state.
       if (this.syncStarting === start) this.syncStarting = undefined;
-      try {
-        await engine.synchronize(rebuild, initialConfirmation
+      await engine.synchronize(rebuild, initialConfirmation
           ? async (tasks) => {
             if (!current()) return undefined;
             const selected = await this.confirmSyncTasks(tasks, true);
@@ -659,11 +602,6 @@ export default class YunpanSyncPlugin extends Plugin {
             if (!selected || (tasks.length > 0 && selected.size === 0)) this.dismissedInitialConfirmations.add(engine);
             return selected;
           } : undefined);
-      } finally {
-        // Report before persistence yields: a new run may replace the engine's
-        // last summary as soon as it becomes idle.
-        this.reportSyncResult(engine, start.syncType);
-      }
       if (!current()) return;
       await this.persistence?.save();
       if (refreshInterruptedStatus) this.scheduleUi(true);
@@ -696,12 +634,6 @@ export default class YunpanSyncPlugin extends Plugin {
       }
       this.backgroundSync = false;
     }
-  }
-
-  private reportSyncResult(engine: SyncEngine, syncType: SyncAnalyticsType): void {
-    const summary = typeof engine.getLastRunSummary === "function" ? engine.getLastRunSummary() : undefined;
-    if (!summary || summary.cancelled) return;
-    this.trackAnalytics("obPlugin_sync_result", syncAnalyticsAttributes(summary, syncType, this.settings.syncObsidianConfig));
   }
 
   async resolveSyncRestriction(): Promise<void> {
@@ -1024,6 +956,7 @@ export default class YunpanSyncPlugin extends Plugin {
     const scheduler = new RequestScheduler();
     const api = new OpenApiClient({
       scheduler,
+      device: () => this.deviceContext(),
       baseUrl: this.settings.openapiBaseUrl,
       accessToken: () => this.secrets.getAuth()?.accessToken ?? "",
       qid: () => this.secrets.getAuth()?.qid ?? "",
@@ -1432,7 +1365,7 @@ class YunpanSyncSettingTab extends PluginSettingTab {
     });
     upperBound.createSpan({ text: "MB" });
     new Setting(filterGroup).setName("同步 obsidian 配置")
-      .setDesc(".obsidian 为笔记仓库的系统配置，默认关闭，开启后迁移笔记时会自动同步笔记软件配置")
+      .setDesc("同步 .obsidian 中的软件配置，默认关闭。开启后仍默认排除 workspace.json、workspace-mobile.json 和旧版 workspace 工作区状态文件；可在过滤规则中恢复同步。")
       .addToggle((toggle) => toggle.setValue(this.owner.settings.syncObsidianConfig)
         .onChange((value) => void this.owner.setSyncObsidianConfig(value)));
     new Setting(filterGroup).setName("同步过滤的文件格式")
@@ -1446,7 +1379,6 @@ class YunpanSyncSettingTab extends PluginSettingTab {
     new Setting(this.createGroup("同步遇到问题？")).setName("一键自动修复")
       .setDesc("重新检查云端目录和同步记录，用于修复云端文件未显示或同步状态异常。")
       .addButton((button) => button.setButtonText("自动修复").onClick(() => {
-        this.owner.trackAnalytics("obPlugin_autoFix_click");
         void this.owner.syncNow(true);
       }));
 
@@ -1609,7 +1541,6 @@ class YunpanSyncSettingTab extends PluginSettingTab {
   }
 
   private startLogin(): Promise<void> {
-    this.owner.trackLoginClick();
     return this.owner.currentStatus.phase === "login" ? this.owner.relogin() : this.owner.login();
   }
 
@@ -1658,7 +1589,6 @@ class YunpanSyncSettingTab extends PluginSettingTab {
       .setDesc("任何设备、随时随地，让文件都实时同步")
       .addButton((button) => button.setButtonText("前往体验").setCta()
         .onClick(() => {
-          this.owner.trackAnalytics("obPlugin_offialWeb_click");
           openProductLink(this.owner.settings.environment, "officialSite");
         }));
     new Setting(group).setName("问题反馈")

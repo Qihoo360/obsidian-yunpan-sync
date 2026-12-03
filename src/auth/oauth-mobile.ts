@@ -1,5 +1,6 @@
 import { requestUrl, type RequestUrlParam } from "obsidian";
 import type { CloudAuth } from "./secrets.js";
+import type { DeviceContext } from "../net/device-context.js";
 import { exchangeOAuthCode } from "./oauth.js";
 import { withLoginCancellation } from "./cancellation.js";
 
@@ -70,7 +71,8 @@ export class MobileOAuth {
   private readonly issuer: string;
 
   constructor(private readonly environment: "production", private readonly openApiUrl: string,
-    private readonly reportProgress?: (message: string) => void, private readonly signal?: AbortSignal) {
+    private readonly reportProgress?: (message: string) => void, private readonly signal?: AbortSignal,
+    private readonly device: DeviceContext = {}) {
     this.issuer = mobileIssuer(environment);
   }
 
@@ -163,6 +165,6 @@ export class MobileOAuth {
     const exchanged = json(response);
     const oauthCode = typeof exchanged.oauth_code === "string" ? exchanged.oauth_code : "";
     if (!oauthCode) throw new Error("OAuth 授权已失效");
-    return withLoginCancellation(() => exchangeOAuthCode(this.openApiUrl, oauthCode), this.signal);
+    return withLoginCancellation(() => exchangeOAuthCode(this.openApiUrl, oauthCode, { ...this.device, authAction: "login" }), this.signal);
   }
 }

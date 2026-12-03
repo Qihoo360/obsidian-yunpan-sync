@@ -195,7 +195,7 @@ vi.mock("../src/auth/oauth-desktop.js", () => ({
 }));
 
 import YunpanSyncPlugin from "../src/main.js";
-import { DEFAULT_SETTINGS } from "../src/settings.js";
+import { WORKSPACE_FILTER_RULES, WORKSPACE_FILTER_VERSION, DEFAULT_SETTINGS } from "../src/settings.js";
 import { AUTH_SECRET_ID, LEGACY_AUTH_SECRET_ID, MOBILE_PENDING_OAUTH_SECRET_ID } from "../src/auth/secrets.js";
 import { SyncPreflightError } from "../src/sync/quota.js";
 import { SyncEngine, type EngineStatus, type ConfirmSyncTasks } from "../src/sync/engine.js";
@@ -872,26 +872,9 @@ describe("login settings and installation lifecycle", () => {
     await plugin.onunload();
   });
 
-  it.each([
-    ["automatic", true, "manual"], ["scheduled", true, "manual"],
-    ["automatic", false, "auto"], ["scheduled", false, "lowAuto"],
-  ] as const)("reports %s synchronization with interactive=%s as %s", async (mode, interactive, expected) => {
-    const { plugin, engine } = await recoveryPlugin(mode);
-    const track = vi.spyOn(plugin, "trackAnalytics");
-    vi.spyOn(plugin, "showSyncProgress").mockImplementation(() => {});
-    Object.assign(engine, { getLastRunSummary: () => ({ files: [{ path: "note.md", size: 1536 }], failures: [], cancelled: false }) });
-    await plugin.syncNow(false, interactive);
-    expect(track).toHaveBeenCalledExactlyOnceWith("obPlugin_sync_result", expect.objectContaining({
-      syncType: expected, fileName: '["note.md 1.5KB"]',
-    }));
-    await plugin.onunload();
-  });
-
-  it.each(["preflight", "running"] as const)("promotes an automatic run during %s when a manual sync joins it", async stage => {
+  it.each(["preflight", "running"] as const)("joins an automatic run during %s without starting duplicate synchronization", async stage => {
     const { plugin, engine } = await recoveryPlugin();
-    const track = vi.spyOn(plugin, "trackAnalytics");
     vi.spyOn(plugin, "showSyncProgress").mockImplementation(() => {});
-    Object.assign(engine, { getLastRunSummary: () => ({ files: [], failures: [], cancelled: false }) });
     let release!: () => void;
     const held = new Promise<void>(resolve => { release = resolve; });
     if (stage === "preflight") Object.assign(plugin, { api: { call: vi.fn(() => held) } });
@@ -908,51 +891,8 @@ describe("login settings and installation lifecycle", () => {
     release();
     await first;
     expect(engine.synchronize).toHaveBeenCalledOnce();
-    expect(track).toHaveBeenCalledExactlyOnceWith("obPlugin_sync_result", expect.objectContaining({ syncType: "manual" }));
 
-    track.mockClear();
     await plugin.syncNow(false, false);
-    expect(track).toHaveBeenCalledExactlyOnceWith("obPlugin_sync_result", expect.objectContaining({ syncType: "auto" }));
-    await plugin.onunload();
-  });
-
-  it("reports each run before a later run can replace its summary during persistence", async () => {
-    const { plugin, engine } = await recoveryPlugin();
-    const track = vi.spyOn(plugin, "trackAnalytics");
-    vi.spyOn(plugin, "showSyncProgress").mockImplementation(() => {});
-    let summary = { files: [{ path: "first.md", size: 1024 }], failures: [], cancelled: false };
-    Object.assign(engine, { getLastRunSummary: () => summary });
-    let saving!: () => void;
-    let release!: () => void;
-    const startedSaving = new Promise<void>(resolve => { saving = resolve; });
-    const saved = new Promise<void>(resolve => { release = resolve; });
-    harness.save.mockImplementationOnce(async () => { saving(); await saved; });
-    const first = plugin.syncNow(false, false);
-    await startedSaving;
-    summary = { ...summary, files: [{ path: "second.md", size: 2048 }] };
-    await plugin.syncNow();
-    release();
-    await first;
-    expect(engine.synchronize).toHaveBeenCalledTimes(2);
-    expect(track.mock.calls).toEqual([
-      ["obPlugin_sync_result", expect.objectContaining({ syncType: "auto", fileName: '["first.md 1KB"]' })],
-      ["obPlugin_sync_result", expect.objectContaining({ syncType: "manual", fileName: '["second.md 2KB"]' })],
-    ]);
-    await plugin.onunload();
-  });
-
-  it.each(["partial", "error", "cancelled"] as const)("reports %s runs without losing their manual source", async outcome => {
-    const { plugin, engine } = await recoveryPlugin();
-    const track = vi.spyOn(plugin, "trackAnalytics");
-    vi.spyOn(plugin, "showSyncProgress").mockImplementation(() => {});
-    Object.assign(engine, { getLastRunSummary: () => ({
-      files: [{ path: "bad.md", size: 1024 }], failures: [{ path: "bad.md", reason: "HTTP 500" }],
-      cancelled: outcome === "cancelled",
-    }) });
-    if (outcome === "error") engine.synchronize.mockRejectedValueOnce(new Error("HTTP 500"));
-    await plugin.syncNow();
-    if (outcome === "cancelled") expect(track).not.toHaveBeenCalled();
-    else expect(track).toHaveBeenCalledExactlyOnceWith("obPlugin_sync_result", expect.objectContaining({ syncType: "manual", failFileNum: "1" }));
     await plugin.onunload();
   });
 
@@ -1054,6 +994,39 @@ describe("login settings and installation lifecycle", () => {
     await plugin.syncNow(false, interactive);
     expect(plugin.currentStatus).toMatchObject({ phase: "idle", message: "同步完成", failed: 0 });
     expect(harness.notice.mock.calls.map(call => call[0])).toEqual(interactive ? ["360AI 云盘同步完成"] : []);
+    await plugin.onunload();
+  });
+
+  it.each([false, true])("persists workspace defaults on upgrade and respects later removal (mobile=%s)", async mobile => {
+    harness.platform.isMobileApp = mobile; harness.platform.isIosApp = mobile;
+    harness.persisted = { ...DEFAULT_SETTINGS, mode: "manual", workspaceFilterVersion: 0,
+      filterRules: [{ id: "mine", enabled: true, action: "exclude", pattern: "**/*.log", caseSensitive: false }] };
+    const plugin = await loadPlugin();
+    const saved = harness.persisted as typeof DEFAULT_SETTINGS;
+    expect(saved.workspaceFilterVersion).toBe(WORKSPACE_FILTER_VERSION);
+    expect(saved.filterRules.slice(0, 3)).toEqual(WORKSPACE_FILTER_RULES);
+    expect(saved.filterRules.at(-1)?.id).toBe("mine");
+    await plugin.setFilterRules(plugin.settings.filterRules.filter(rule => !rule.id.startsWith("workspace-v1-")));
+    const rules = structuredClone(plugin.settings.filterRules);
+    await plugin.onunload();
+    const reloaded = await loadPlugin();
+    expect(reloaded.settings.filterRules).toEqual(rules);
+    expect((harness.persisted as typeof DEFAULT_SETTINGS).workspaceFilterVersion).toBe(WORKSPACE_FILTER_VERSION);
+    await reloaded.onunload();
+  });
+
+  it("does not schedule automatic sync for excluded workspace changes", async () => {
+    vi.useFakeTimers();
+    harness.persisted = { ...DEFAULT_SETTINGS, mode: "automatic", syncObsidianConfig: true };
+    const plugin = await loadPlugin();
+    const sync = vi.spyOn(plugin, "syncNow").mockResolvedValue();
+    const onModify = harness.vaultOn.mock.calls.find(call => call[0] === "modify")![1];
+    for (const { pattern } of WORKSPACE_FILTER_RULES) onModify({ path: pattern });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(sync).not.toHaveBeenCalled();
+    onModify({ path: ".obsidian/hotkeys.json" });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(sync).toHaveBeenCalledExactlyOnceWith(false, false);
     await plugin.onunload();
   });
 
@@ -1288,7 +1261,7 @@ describe("login settings and installation lifecycle", () => {
     let plugin = await loadPlugin();
     expect(plugin.auth).toEqual(auth);
     expect(plugin.currentStatus.message).toBe("已登录");
-    expect(refresh).toHaveBeenCalledTimes(2); // Startup and explicit settings entry.
+    expect(refresh).toHaveBeenCalledTimes(1); // Explicit settings entry fetches the account profile.
     for (let reload = 0; reload < 2; reload++) {
       await plugin.onunload();
       expect(harness.secrets.get(AUTH_SECRET_ID)).toBe(JSON.stringify(auth));

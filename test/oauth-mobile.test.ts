@@ -110,7 +110,7 @@ describe("mobile OAuth", () => {
       url: "https://mcp.yunpan.com/oauth/360/mobile-exchange",
       method: "POST",
     });
-    expect(requestUrl.mock.calls[3]?.[0]).toMatchObject({ url: "https://openapi.eyun.360.cn/intf.php?method=Oauth.getAccessTokenByOauthCode&oauth_code=cloud-oauth-code&client_env=obsidian&client_src=obsidian-yunpan-sync&grant_type=authorization_code&sub_channel=" });
+    expect(requestUrl.mock.calls[3]?.[0]).toMatchObject({ url: "https://openapi.eyun.360.cn/intf.php?method=Oauth.getAccessTokenByOauthCode&oauth_code=cloud-oauth-code&client_env=obsidian&client_src=obsidian-yunpan-sync&grant_type=authorization_code&sub_channel=obsidian&auth_action=login&devName=&devID=&m2=" });
   });
 
   it("rejects a callback with the wrong state before exchanging anything", async () => {

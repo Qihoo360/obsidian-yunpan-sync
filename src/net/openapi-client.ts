@@ -1,3 +1,4 @@
+import type { DeviceContext } from "./device-context.js";
 import { assertProductionOpenApiUrl } from "./production-url.js";
 import { createSignedOpenApiParams } from "./signing.js";
 import { RequestScheduler, isRateLimitError } from "./request-scheduler.js";
@@ -91,6 +92,7 @@ export interface OpenApiClientOptions {
   accessToken: () => string;
   qid: () => string;
   cloudToken?: () => string;
+  device?: () => DeviceContext;
   accessTokenExpiresAt?: () => number;
   refreshAccessToken?: () => Promise<void>;
   signingSecret: () => string;
@@ -186,10 +188,15 @@ export class OpenApiClient {
     if (!accessToken) throw new OpenApiError("Missing OAuth access token");
     if (method !== "Oauth.getAccessTokenByOauthCode" && !qid) throw new OpenApiError("Missing qid");
 
-    const source: Record<string, string> = { method, access_token: accessToken, qid, sub_channel: "" };
+    const source: Record<string, string> = { method, access_token: accessToken, qid };
     for (const [key, value] of Object.entries(input)) {
       if (value !== undefined && value !== null) source[key] = String(value);
     }
+    source.sub_channel = "obsidian";
+    const device = this.options.device?.();
+    source.devName = device?.devName ?? "";
+    source.devID = device?.devID ?? "";
+    source.m2 = device?.m2 ?? "";
     if (method === "Sync.getUploadFileAddr") {
       const cloudToken = this.options.cloudToken?.() ?? "";
       if (!cloudToken) throw new OpenApiError("Missing cloud token");

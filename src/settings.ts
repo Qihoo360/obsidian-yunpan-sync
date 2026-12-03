@@ -2,6 +2,7 @@ export type SyncMode = "manual" | "automatic" | "scheduled";
 export type Environment = "production";
 export const FILE_SIZE_MB = 1024 * 1024;
 export const MOBILE_FILTER_VERSION = 1;
+export const WORKSPACE_FILTER_VERSION = 1;
 export const MOBILE_EXCLUDED_EXTENSIONS = (
   "dwg dxf dgn step stp iges igs stl obj fbx blend skp rvt ifc " +
   "mp4 mov mkv avi wmv webm flv m4v 3gp " +
@@ -21,24 +22,33 @@ export interface FilterRule {
   caseSensitive: boolean;
 }
 
+export const WORKSPACE_FILTER_RULES: readonly FilterRule[] = [
+  { id: "workspace-v1-desktop", pattern: ".obsidian/workspace.json" },
+  { id: "workspace-v1-mobile", pattern: ".obsidian/workspace-mobile.json" },
+  { id: "workspace-v1-legacy", pattern: ".obsidian/workspace" },
+].map(rule => ({ ...rule, enabled: true, action: "exclude" as const, caseSensitive: false }));
+
 export const DEFAULT_FILTER_RULES: readonly FilterRule[] = [
-  "**/*.nutstore-sync-*.download",
-  "**/__MACOSX",
-  "**/.DS_Store",
-  "**/.env",
-  "**/.nomedia",
-  "**/.env.*",
-  "**/.git",
-  "**/.github",
-  "**/.gitlab",
-  "**/.idea",
-  "**/.svn",
-  "**/.trash",
-  "**/.vscode",
-  "**/.codex",
-  "**/.opencode",
-  "**/.claude",
-].map((pattern, index) => ({ id: `default-${index + 1}`, enabled: true, pattern, action: "exclude" as const, caseSensitive: false }));
+  ...WORKSPACE_FILTER_RULES,
+  ...[
+    "**/*.nutstore-sync-*.download",
+    "**/__MACOSX",
+    "**/.DS_Store",
+    "**/.env",
+    "**/.nomedia",
+    "**/.env.*",
+    "**/.git",
+    "**/.github",
+    "**/.gitlab",
+    "**/.idea",
+    "**/.svn",
+    "**/.trash",
+    "**/.vscode",
+    "**/.codex",
+    "**/.opencode",
+    "**/.claude",
+  ].map((pattern, index) => ({ id: `default-${index + 1}`, enabled: true, pattern, action: "exclude" as const, caseSensitive: false })),
+];
 
 export interface PluginSettings {
   environment: Environment;
@@ -58,6 +68,7 @@ export interface PluginSettings {
   minFileSizeMB: number;
   maxFileSizeMB: number;
   mobileFilterVersion: number;
+  workspaceFilterVersion: number;
 }
 
 export const DEFAULT_SETTINGS: PluginSettings = {
@@ -78,6 +89,7 @@ export const DEFAULT_SETTINGS: PluginSettings = {
   minFileSizeMB: 0,
   maxFileSizeMB: 30,
   mobileFilterVersion: 0,
+  workspaceFilterVersion: WORKSPACE_FILTER_VERSION,
 };
 
 export function validFileSizeRange(min: number, max: number): boolean {
@@ -122,6 +134,18 @@ export function normalizeSettings(input: Partial<PluginSettings> | null | undefi
     filterRules = [...MOBILE_EXCLUDED_EXTENSIONS.map(extension => ({ id: `mobile-v1-${extension}`,
       enabled: true, action: "exclude" as const, pattern: `**/*.${extension}`, caseSensitive: false })), ...filterRules];
   }
+  const workspaceFilterVersion = Number(input?.workspaceFilterVersion) || 0;
+  if (workspaceFilterVersion < WORKSPACE_FILTER_VERSION) {
+    // Prepend only missing defaults so existing user rules retain their priority.
+    // A disabled equivalent rule is intentional and must remain disabled.
+    const missingRules = WORKSPACE_FILTER_RULES.filter(defaultRule => !filterRules.some(rule => {
+      if (rule.id === defaultRule.id) return true;
+      const pattern = rule.pattern.replaceAll("\\", "/").replace(/^\/+/, "");
+      return rule.action !== "include" &&
+        (rule.caseSensitive ? pattern : pattern.toLowerCase()) === defaultRule.pattern;
+    }));
+    filterRules = [...missingRules.map(rule => ({ ...rule })), ...filterRules];
+  }
   const min = input?.minFileSizeMB ?? DEFAULT_SETTINGS.minFileSizeMB;
   const max = input?.maxFileSizeMB ?? DEFAULT_SETTINGS.maxFileSizeMB;
   const validRange = validFileSizeRange(min, max);
@@ -142,6 +166,7 @@ export function normalizeSettings(input: Partial<PluginSettings> | null | undefi
     filterRules,
     minFileSizeMB: validRange ? min : DEFAULT_SETTINGS.minFileSizeMB,
     maxFileSizeMB: validRange ? max : DEFAULT_SETTINGS.maxFileSizeMB,
+    workspaceFilterVersion: Math.max(WORKSPACE_FILTER_VERSION, workspaceFilterVersion),
     mobileFilterVersion: mobile ? Math.max(MOBILE_FILTER_VERSION, mobileFilterVersion) : mobileFilterVersion,
     openapiBaseUrl: "https://openapi.eyun.360.cn/intf.php",
   };

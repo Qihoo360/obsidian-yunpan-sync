@@ -86,6 +86,7 @@
 - 移动端同步跟随 Obsidian 的在线/离线事件，前台运行，切到后台暂停；插件不配置或判断 Wi-Fi/蜂窝网络类型，因为 Obsidian 移动端没有向第三方插件提供可靠的网络传输类型接口。
 - 网络限制覆盖同步元数据、传输、请求重试及同步触发的凭据续期，不限制用户主动登录和查看账号。切换到不允许的网络后不发起新的同步请求；Obsidian 已发出的请求无法可靠取消，可能仍产生少量尾部流量。
 - 可选择同步 `.obsidian` 配置目录；插件自身目录始终排除，避免同步本地数据库、凭据和设备状态。
+- 开启配置目录同步后，默认排除 `.obsidian/workspace.json`、`.obsidian/workspace-mobile.json` 和旧版 `.obsidian/workspace`，避免频繁更新的标签页、侧栏布局和设备工作区状态互相覆盖。这三条规则会为新老用户补充一次，原有规则优先；在“过滤规则”中停用或删除对应排除项并保存，可恢复同步，之后不会再次补回。排除会保留两端已有文件及同步基线。其他软件配置、主题、CSS 片段及第三方插件配置继续按现有规则同步。
 - `.trash`、`.yunpan-sync`、系统文件和常见临时文件始终排除。
 - 可按路径和通配符设置“排除”或“包含”规则，例如排除 `Private/**` 后包含 `Private/keep/**`；规则同时作用于上传和下载。
 - 每个 Vault 绑定一个独立的 360AI 云盘目录，可在可视化目录选择器中选择或新建目录。
@@ -185,6 +186,7 @@ When both local and remote content have changed since the same baseline, the plu
 - Mobile synchronization follows Obsidian online/offline events, runs in the foreground, and pauses in the background. The plugin does not configure or infer Wi-Fi versus cellular because Obsidian mobile does not expose a reliable transport-type API to third-party plugins.
 - Retrying a filename error refreshes remote metadata and resolves tasks by stable node identity, including parent renames and moves. Scan-only errors also have a retry action. Invalid names are never truncated or replaced automatically.
 - You may enable `.obsidian` synchronization. The plugin's own directory is always excluded so its database, credentials, and device state never enter the sync set.
+- When configuration sync is enabled, `.obsidian/workspace.json`, `.obsidian/workspace-mobile.json`, and the legacy `.obsidian/workspace` are excluded by default to keep frequently changing tabs, sidebar layouts, and workspace state local to each device. These three rules are added once for both new and existing installations, with existing rules taking priority. Disable or delete the exclusions in Filter rules and save to resume syncing; they will not be added again. Excluded files and their sync baselines are preserved on both sides. Other settings, themes, CSS snippets, and third-party plugin settings continue to follow the existing rules.
 - `.trash`, `.yunpan-sync`, operating-system metadata, and common temporary files are always excluded.
 - Include or exclude paths and wildcards; rules are evaluated from top to bottom and the last match wins. The filter applies to both uploads and downloads.
 - Each vault binds to one 360AI Cloud Disk folder, selected or created through the visual cloud directory picker.

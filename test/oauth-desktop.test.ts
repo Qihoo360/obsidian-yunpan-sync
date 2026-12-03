@@ -36,7 +36,7 @@ describe("desktop HTTPS OAuth", () => {
     const pending = { state: "state", verifier: "A".repeat(43), clientId: "client", createdAt: Date.now(), issuer: "https://mcp.yunpan.com", flow: "desktop" as const };
     await expect(new DesktopOAuth("production", "https://openapi.eyun.360.cn/intf.php").complete({ state: "wrong", code: "code" }, pending)).rejects.toThrow("state");
     await expect(new DesktopOAuth("production", "https://openapi.eyun.360.cn/intf.php").complete({ state: "state", code: "code" }, pending)).resolves.toEqual(auth);
-    expect(exchangeOAuthCode).toHaveBeenCalledWith("https://openapi.eyun.360.cn/intf.php", "cloud-code");
+    expect(exchangeOAuthCode).toHaveBeenCalledWith("https://openapi.eyun.360.cn/intf.php", "cloud-code", { authAction: "login" });
     expect(requestUrl).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ url: "https://mcp.yunpan.com/oauth/360/exchange",
       body: new URLSearchParams({ client_id: "client", code: "code", redirect_uri: "obsidian://yunpan-sync", code_verifier: pending.verifier }).toString() }));
   });

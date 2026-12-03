@@ -13,6 +13,7 @@ function walk(directory, prefix = "") {
     if (entry.isDirectory()) { walk(path, name + "/"); continue; }
     const text = readFileSync(path, "utf8");
     if (name !== "scripts/check-public.mjs" && forbidden.some((pattern) => pattern.test(text))) throw new Error(`Non-public content: ${name}`);
+    if ((name.startsWith("src/") || name === "main.js") && /RadarAnalytics|obPlugin_|ps[.]s[.]360[.]cn|RADAR_APP_KEY/.test(text)) throw new Error(`Client analytics returned: ${name}`);
     if (name.startsWith("src/") && /DiagnosticSink|emitDiagnostic|logDiagnostic|showDiagnostics|exportDiagnostics|listLogs|\.database\.log\(|"qa"/.test(text)) throw new Error(`Removed feature returned: ${name}`);
   }
 }

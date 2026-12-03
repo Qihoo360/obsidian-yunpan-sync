@@ -55,7 +55,7 @@ describe("plugin settings", () => {
   });
 
   it("normalizes persisted filter rules without sharing mutable defaults", () => {
-    const normalized = normalizeSettings({ filterRules: [
+    const normalized = normalizeSettings({ workspaceFilterVersion: DEFAULT_SETTINGS.workspaceFilterVersion, filterRules: [
       { id: "custom", enabled: false, pattern: "  **/*.PDF  ", caseSensitive: true },
       { id: "invalid", enabled: true, pattern: "", caseSensitive: false },
     ] });

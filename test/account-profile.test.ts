@@ -57,14 +57,6 @@ describe("account profile", () => {
     });
   });
 
-  it("preserves Radar common account properties when returned by the API", () => {
-    expect(normalizeAccountProfile({ eid: "e1", package_id: 210, register_src: "src",
-      channel: "channel", sub_channel: "sub", channel_type: "type" }, "q1")).toMatchObject({
-      eid: "e1", packageId: "210", registerSrc: "src", channel: "channel",
-      subchannel: "sub", channelType: "type",
-    });
-  });
-
   it("uses nickname before the other identity fields", () => {
     expect(accountDisplayIdentity({
       displayName: "备用昵称", nickname: "真实昵称", username: "user-name",

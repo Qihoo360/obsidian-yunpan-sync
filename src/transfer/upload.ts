@@ -66,7 +66,7 @@ export class UploadMachine {
     if (saved && saved.fileHash !== hashes.fileHash && input.transferId) this.progress?.clearTransfer(input.transferId);
     if (saved?.fileHash === hashes.fileHash && saved.finalTicket) {
       const result = await this.api.call<Record<string, unknown>>("Sync.addFile", {
-        tk: saved.finalTicket, is_createdir: 1, detail: 1, owner_qid: this.ownerQid(),
+        tk: saved.finalTicket, is_createdir: 1, detail: 1, owner_qid: this.ownerQid(), fname: input.path, fsize: size,
       });
       this.progress?.clearTransfer(input.transferId!);
       await this.persistProgress();
@@ -95,7 +95,7 @@ export class UploadMachine {
       await this.persistProgress();
       await check();
       const result = await this.api.call<Record<string, unknown>>("Sync.addFile", {
-        tk: ticket, is_createdir: 1, detail: 1, owner_qid: this.ownerQid(),
+        tk: ticket, is_createdir: 1, detail: 1, owner_qid: this.ownerQid(), fname: input.path, fsize: size,
       });
       if (input.transferId) this.progress?.clearTransfer(input.transferId);
       await this.persistProgress();
@@ -154,7 +154,7 @@ export class UploadMachine {
     if (!ticket) throw new Error("Upload did not return a ticket");
     await check();
     const result = await this.api.call<Record<string, unknown>>("Sync.addFile", {
-      tk: ticket, is_createdir: 1, detail: 1, owner_qid: this.ownerQid(),
+      tk: ticket, is_createdir: 1, detail: 1, owner_qid: this.ownerQid(), fname: input.path, fsize: size,
     });
     if (input.transferId) this.progress?.clearTransfer(input.transferId);
     await this.persistProgress();

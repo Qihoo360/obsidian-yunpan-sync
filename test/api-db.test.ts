@@ -28,6 +28,17 @@ describe("OpenAPI client", () => {
     expect(new URL(request!.url).searchParams.get("sign")).toMatch(/^[a-f0-9]{32}$/);
   });
 
+  it("fixes the Obsidian source and device metadata without changing signatures", async () => {
+    const transport = vi.fn(async (_request: HttpRequest): Promise<HttpResponse> => ({ status: 200, json: { errno: 0, data: {} } }));
+    const client = new OpenApiClient({ baseUrl: "https://openapi.eyun.360.cn/intf.php", accessToken: () => "access",
+      qid: () => "42", device: () => ({ devName: "我的电脑", devID: "device-42" }), signingSecret: () => "secret", transport });
+    await client.call("File.rename", { src_name: "/old.md", new_name: "new.md", sub_channel: "other", devName: "fake", devID: "fake" });
+    const first = new URL(transport.mock.calls[0]![0].url).searchParams;
+    expect(Object.fromEntries(first)).toMatchObject({ sub_channel: "obsidian", devName: "我的电脑", devID: "device-42" });
+    await client.call("File.rename", { src_name: "/old.md", new_name: "new.md" });
+    expect(new URL(transport.mock.calls[1]![0].url).searchParams.get("sign")).toBe(first.get("sign"));
+  });
+
   it("falls back to the response text when mobile JSON decoding is unavailable", async () => {
     const client = new OpenApiClient({
       baseUrl: "https://openapi.eyun.360.cn/intf.php",

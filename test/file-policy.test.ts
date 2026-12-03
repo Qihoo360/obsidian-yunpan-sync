@@ -28,7 +28,7 @@ describe("file size policy and mobile defaults", () => {
     expect(normalizeSettings({ maxFileSizeMB: 0 })).toMatchObject({ minFileSizeMB: 0, maxFileSizeMB: 30 });
   });
   it("migrates mobile exclusions once before user rules and preserves desktop rules", () => {
-    const input = { filterRules: [{ id: "mine", enabled: true, action: "include" as const, pattern: "**/*.mp4", caseSensitive: false }] };
+    const input = { workspaceFilterVersion: DEFAULT_SETTINGS.workspaceFilterVersion, filterRules: [{ id: "mine", enabled: true, action: "include" as const, pattern: "**/*.mp4", caseSensitive: false }] };
     const mobile = normalizeSettings(input, true);
     expect(mobile.filterRules.at(-1)?.id).toBe("mine");
     expect(ignored("movie.mp4", mobile)).toBe(false);

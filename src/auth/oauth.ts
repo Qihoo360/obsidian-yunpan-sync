@@ -1,6 +1,7 @@
 import { assertProductionOpenApiUrl } from "../net/production-url.js";
 import { requestUrl } from "obsidian";
 import type { CloudAuth } from "./secrets.js";
+import type { DeviceContext } from "../net/device-context.js";
 
 interface OAuthEnvelope {
   errno: number;
@@ -16,14 +17,22 @@ export class OauthCodeExpiredError extends Error {
   }
 }
 
-export async function exchangeOAuthCode(openApiUrl: string, oauthCode: string): Promise<CloudAuth> {
+export interface OAuthRequestContext extends DeviceContext {
+  authAction?: "login" | "refresh";
+}
+
+export async function exchangeOAuthCode(openApiUrl: string, oauthCode: string, context: OAuthRequestContext = {}): Promise<CloudAuth> {
   const url = assertProductionOpenApiUrl(openApiUrl);
   url.searchParams.set("method", "Oauth.getAccessTokenByOauthCode");
   url.searchParams.set("oauth_code", oauthCode);
   url.searchParams.set("client_env", "obsidian");
   url.searchParams.set("client_src", "obsidian-yunpan-sync");
   url.searchParams.set("grant_type", "authorization_code");
-  url.searchParams.set("sub_channel", "");
+  url.searchParams.set("sub_channel", "obsidian");
+  url.searchParams.set("auth_action", context.authAction ?? "login");
+  url.searchParams.set("devName", context.devName ?? "");
+  url.searchParams.set("devID", context.devID ?? "");
+  url.searchParams.set("m2", context.m2 ?? "");
   const response = await requestUrl({ url: url.toString(), method: "GET", headers: { Accept: "application/json" }, throw: false });
   if (response.status < 200 || response.status >= 300) throw new Error(`OAuth token exchange failed: HTTP ${response.status}`);
   const envelope = response.json as OAuthEnvelope;

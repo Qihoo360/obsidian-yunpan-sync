@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import { TAbstractFile, TFile, TFolder } from "obsidian";
 import { SyncEngine } from "../src/sync/engine.js";
 import { SyncDatabase } from "../src/storage/database.js";
-import { DEFAULT_SETTINGS, FILE_SIZE_MB, type PluginSettings } from "../src/settings.js";
+import { DEFAULT_SETTINGS, FILE_SIZE_MB, normalizeSettings, WORKSPACE_FILTER_RULES, type PluginSettings } from "../src/settings.js";
 import { cloudFileHashes } from "../src/transfer/hashes.js";
 import type { SyncQuota } from "../src/sync/quota.js";
 import { DownloadMachine } from "../src/transfer/download.js";
@@ -280,6 +280,97 @@ async function synchronize(engine: SyncEngine): Promise<void> {
 }
 
 describe("complete in-memory two-way synchronization", () => {
+  it("skips workspace content before reading or transferring it, while syncing other config", async () => {
+    const { vault, cloud, engine, settings, db } = await harness();
+    settings.syncObsidianConfig = true;
+    vault.mkdir(".obsidian"); cloud.mkdir("/Obsidian/.obsidian");
+    for (const { pattern } of WORKSPACE_FILTER_RULES) {
+      vault.putFile(pattern, "local layout");
+      await cloud.putFile(`/Obsidian/${pattern}`, "remote layout");
+    }
+    vault.putFile(".obsidian/hotkeys.json", "local config");
+    await cloud.putFile("/Obsidian/.obsidian/appearance.json", "remote config");
+    const read = vi.spyOn(vault.adapter, "readBinary");
+    const upload = vi.spyOn(cloud.uploader, "upload");
+    const download = vi.spyOn(cloud.downloader, "download");
+    await synchronize(engine);
+    for (const { pattern } of WORKSPACE_FILTER_RULES) {
+      expect(read.mock.calls.some(([path]) => path === pattern)).toBe(false);
+      expect(upload.mock.calls.some(([input]) => input.path === `/Obsidian/${pattern}`)).toBe(false);
+      expect(download.mock.calls.some(([input]) => input.path === `/Obsidian/${pattern}`)).toBe(false);
+      expect(vault.text(pattern)).toBe("local layout");
+      expect(cloud.text(`/Obsidian/${pattern}`)).toBe("remote layout");
+    }
+    expect(cloud.text("/Obsidian/.obsidian/hotkeys.json")).toBe("local config");
+    expect(vault.text(".obsidian/appearance.json")).toBe("remote config");
+    expect(db.listFailedTasks()).toEqual([]);
+  });
+
+  it.each(["local", "remote"])("preserves excluded workspace files and baselines when the %s parent disappears", async side => {
+    const { vault, cloud, engine, settings, db } = await harness();
+    settings.syncObsidianConfig = true;
+    settings.filterRules = settings.filterRules.filter(rule => !rule.id.startsWith("workspace-v1-"));
+    vault.mkdir(".obsidian");
+    for (const { pattern } of WORKSPACE_FILTER_RULES) vault.putFile(pattern, "layout");
+    await synchronize(engine);
+    const bases = WORKSPACE_FILTER_RULES.map(({ pattern }) => db.getBase(pattern));
+    expect(bases.every(Boolean)).toBe(true);
+    Object.assign(settings, normalizeSettings({ ...settings, workspaceFilterVersion: 0 }));
+    if (side === "local") vault.delete(".obsidian"); else cloud.remove("/Obsidian/.obsidian");
+    await synchronize(engine);
+    for (const [index, { pattern }] of WORKSPACE_FILTER_RULES.entries()) {
+      expect(side === "local" ? cloud.text(`/Obsidian/${pattern}`) : vault.text(pattern)).toBe("layout");
+      expect(db.getBase(pattern)).toEqual(bases[index]);
+    }
+    expect(db.listPendingTasks()).toEqual([]);
+    expect(db.listFailedTasks()).toEqual([]);
+  });
+
+  it("retires historical workspace transfers without new failures", async () => {
+    const { vault, cloud, engine, settings, db } = await harness();
+    settings.syncObsidianConfig = true;
+    vault.mkdir(".obsidian"); cloud.mkdir("/Obsidian/.obsidian");
+    for (const [index, { pattern }] of WORKSPACE_FILTER_RULES.entries()) {
+      vault.putFile(pattern, "local layout");
+      const nid = await cloud.putFile(`/Obsidian/${pattern}`, "remote layout");
+      db.enqueue({ id: `workspace-upload-${index}`, kind: "upload", path: pattern, payload: { local: { kind: "file", size: 12 } } });
+      db.enqueue({ id: `workspace-download-${index}`, kind: "download", path: pattern, nid, payload: {} });
+    }
+    await synchronize(engine);
+    expect(db.listPendingTasks()).toEqual([]);
+    expect(db.listFailedTasks()).toEqual([]);
+    for (const { pattern } of WORKSPACE_FILTER_RULES) {
+      expect(vault.text(pattern)).toBe("local layout");
+      expect(cloud.text(`/Obsidian/${pattern}`)).toBe("remote layout");
+    }
+  });
+
+  it("resumes workspace synchronization after disabling its default exclusions", async () => {
+    const { vault, cloud, engine, settings } = await harness();
+    settings.syncObsidianConfig = true;
+    vault.mkdir(".obsidian");
+    for (const { pattern } of WORKSPACE_FILTER_RULES) vault.putFile(pattern, "layout");
+    await synchronize(engine);
+    settings.filterRules = settings.filterRules.map(rule => rule.id.startsWith("workspace-v1-") ? { ...rule, enabled: false } : rule);
+    await synchronize(engine);
+    for (const { pattern } of WORKSPACE_FILTER_RULES) expect(cloud.text(`/Obsidian/${pattern}`)).toBe("layout");
+  });
+
+  it("still rejects ordinary files changed during upload", async () => {
+    const { vault, cloud, engine, db } = await harness();
+    vault.putFile("note.md", "original");
+    const upload = cloud.uploader.upload.bind(cloud.uploader);
+    vi.spyOn(cloud.uploader, "upload").mockImplementation(async input => {
+      const result = await upload(input);
+      vault.putFile("note.md", "changed during transfer");
+      return result;
+    });
+    await expect(synchronize(engine)).rejects.toThrow("1 sync task failed");
+    expect(db.getBase("note.md")).toBeUndefined();
+    expect(db.listFailedTasks()).toEqual([expect.objectContaining({ lastError: "Local file changed during upload: note.md" })]);
+    expect(vault.text("note.md")).toBe("changed during transfer");
+  });
+
   it("reports structural operations as completed synchronization items", async () => {
     const { vault, cloud, engine, statuses } = await harness();
     vault.putFile("note.md", "base");
@@ -291,38 +382,29 @@ describe("complete in-memory two-way synchronization", () => {
     await synchronize(engine);
     expect(statuses.at(-1)).toMatchObject({ phase: "idle", operationTotal: 1, operationCompleted: 1 });
     expect(cloud.text("/Obsidian/renamed.md")).toBe("base");
-    expect(engine.getLastRunSummary()?.files).toEqual([{ path: "note.md", destination: "renamed.md", size: 4 }]);
 
     vault.delete("renamed.md");
     await synchronize(engine);
     expect(statuses.at(-1)).toMatchObject({ phase: "idle", operationTotal: 1, operationCompleted: 1 });
     expect(cloud.entries.has("/Obsidian/renamed.md")).toBe(false);
-    expect(engine.getLastRunSummary()?.files).toEqual([{ path: "renamed.md", size: 4 }]);
   });
 
-  it("summarizes uploads, local and remote edits, downloads and local deletions with their correct sizes", async () => {
+  it("synchronizes uploads, edits, downloads and local deletions", async () => {
     const { vault, cloud, engine } = await harness();
     vault.putFile("upload.md", "upload");
     await cloud.putFile("/Obsidian/download.md", "download");
     await synchronize(engine);
-    expect(engine.getLastRunSummary()?.files).toEqual(expect.arrayContaining([
-      { path: "upload.md", size: 6 }, { path: "download.md", size: 8 },
-    ]));
 
     vault.putFile("upload.md", "updated local");
     await cloud.putFile("/Obsidian/download.md", "updated remote content");
     await synchronize(engine);
-    expect(engine.getLastRunSummary()?.files).toEqual(expect.arrayContaining([
-      { path: "upload.md", size: 13 }, { path: "download.md", size: 22 },
-    ]));
 
     cloud.remove("/Obsidian/download.md");
     await synchronize(engine);
-    expect(engine.getLastRunSummary()?.files).toEqual([{ path: "download.md", size: 22 }]);
     expect(vault.text("download.md")).toBeUndefined();
   });
 
-  it("summarizes moves and remote renames with both paths and the baseline size", async () => {
+  it("synchronizes moves and remote renames", async () => {
     const { vault, cloud, engine } = await harness();
     vault.putFile("old.md", "contents");
     await synchronize(engine);
@@ -330,14 +412,12 @@ describe("complete in-memory two-way synchronization", () => {
     await vault.rename(vault.getFileByPath("old.md")!, "archive/moved.md");
     engine.recordRename("old.md", "archive/moved.md");
     await synchronize(engine);
-    expect(engine.getLastRunSummary()?.files).toContainEqual({ path: "old.md", destination: "archive/moved.md", size: 8 });
 
     cloud.rename("/Obsidian/archive/moved.md", "/Obsidian/archive/new.md");
     await synchronize(engine);
-    expect(engine.getLastRunSummary()?.files).toContainEqual({ path: "archive/moved.md", destination: "archive/new.md", size: 8 });
   });
 
-  it("includes conflict copies in the run file summary", async () => {
+  it("creates conflict copies", async () => {
     const { vault, cloud, engine } = await harness();
     vault.putFile("conflict.md", "base");
     await synchronize(engine);
@@ -346,9 +426,6 @@ describe("complete in-memory two-way synchronization", () => {
     await synchronize(engine);
     const copy = vault.paths().find(path => path.startsWith("conflict (conflict-"));
     expect(copy).toBeDefined();
-    expect(engine.getLastRunSummary()?.files).toEqual(expect.arrayContaining([
-      { path: "conflict.md", size: 11 }, { path: copy, size: 10 },
-    ]));
   });
 
   it.each(["upload", "download"] as const)("preserves interrupted %s tasks without pausing automatic mode", async direction => {

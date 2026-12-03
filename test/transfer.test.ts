@@ -17,7 +17,7 @@ describe("upload state machine", () => {
     })).resolves.toMatchObject({ nid: "9" });
 
     expect(makeStore).not.toHaveBeenCalled();
-    expect(api.call).toHaveBeenLastCalledWith("Sync.addFile", expect.objectContaining({ tk: "duplicate-ticket" }));
+    expect(api.call).toHaveBeenLastCalledWith("Sync.addFile", expect.objectContaining({ tk: "duplicate-ticket", fname: "/Root/a.bin", fsize: 12 }));
   });
 
   it("uploads only missing blocks then binds the returned ticket", async () => {
@@ -34,7 +34,7 @@ describe("upload state machine", () => {
     expect(store.callJson.mock.calls.map((call) => call[0])).toEqual(["Upload.request", "Upload.block", "Upload.commit"]);
     expect(store.callJson.mock.calls[1]?.[1].bidx).toBe(2);
     expect(store.callJson.mock.calls[1]?.[1].bhash).toBe(hashes.blocks[1]?.hash);
-    expect(api.call).toHaveBeenLastCalledWith("Sync.addFile", expect.objectContaining({ tk: "final", owner_qid: "88" }));
+    expect(api.call).toHaveBeenLastCalledWith("Sync.addFile", expect.objectContaining({ tk: "final", owner_qid: "88", fname: "/Root/a.bin", fsize: data.byteLength }));
     expect(progress).toHaveBeenLastCalledWith(data.byteLength, data.byteLength);
   });
 
@@ -88,6 +88,7 @@ describe("upload state machine", () => {
     expect(session?.finalTicket).toBe("small-final");
     await expect(uploader.upload(input)).resolves.toMatchObject({ nid: "9" });
     expect(store.callJson).toHaveBeenCalledTimes(1);
+    expect(api.call).toHaveBeenLastCalledWith("Sync.addFile", expect.objectContaining({ fname: input.path, fsize: data.byteLength }));
     expect(api.call).toHaveBeenCalledTimes(3);
   });
 });
