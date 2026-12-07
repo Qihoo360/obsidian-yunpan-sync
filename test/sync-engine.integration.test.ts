@@ -1417,101 +1417,34 @@ describe("complete in-memory two-way synchronization", () => {
     expect(statuses.at(-1)?.skippedFiles).toContainEqual(expect.objectContaining({ path: "growing.md" }));
   });
 
-  it("does not silently skip incompatible files without a user decision", async () => {
+  it("automatically skips incompatible files without blocking the synchronization run", async () => {
     const { vault, cloud, engine, db, statuses } = await harness();
     const bad = `${"文".repeat(86)}.md`;
     await cloud.putFile(`/Obsidian/${bad}`, "too long");
     await cloud.putFile("/Obsidian/normal.md", "normal");
     vault.putFile("local.md", "local");
 
-    expect(await engine.synchronize(false, async tasks => new Set(tasks.map(task => task.id)))).toBe(false);
-    expect(statuses.at(-1)).toMatchObject({ phase: "paused", failed: 0, skippedFiles: [] });
-    expect(statuses.some(status => status.phase === "confirmation" && status.pendingFiles?.[0]?.path === bad)).toBe(true);
-    expect(db.getLastSuccessfulSync()).toBeUndefined();
-    expect(vault.text("normal.md")).toBeUndefined();
-    expect(cloud.text("/Obsidian/local.md")).toBeUndefined();
+    expect(await engine.synchronize(false, async tasks => new Set(tasks.map(task => task.id)))).toBe(true);
+    expect(statuses.at(-1)).toMatchObject({ phase: "idle", failed: 0, message: "同步完成，已跳过 1 个文件" });
+    expect(vault.text("normal.md")).toBe("normal");
+    expect(cloud.text("/Obsidian/local.md")).toBe("local");
     expect(cloud.text(`/Obsidian/${bad}`)).toBe("too long");
+    expect(db.listPendingTasks()).toEqual([]);
+    expect(db.listFailedTasks()).toEqual([]);
   });
 
-  it("waits for an explicit choice and asks again next run after a one-time skip", async () => {
-    const { vault, cloud, engine, statuses, settings } = await harness();
-    const bad = `${"文".repeat(86)}.md`;
-    await cloud.putFile(`/Obsidian/${bad}`, "too long");
-    await cloud.putFile("/Obsidian/normal.md", "normal");
-    const originalRules = structuredClone(settings.filterRules);
-    let decide!: (choices: ReadonlyMap<string, "skip">) => void;
-    let ready!: () => void;
-    const waiting = new Promise<void>(resolve => { ready = resolve; });
-    const syncing = engine.synchronize(false, async tasks => new Set(tasks.map(task => task.id)), async files => {
-      expect(files).toEqual([expect.objectContaining({ path: bad })]);
-      const decision = new Promise<ReadonlyMap<string, "skip">>(resolve => { decide = resolve; });
-      ready();
-      return decision;
-    });
-    await waiting;
-    expect(engine.isRunning()).toBe(true);
-    expect(statuses.at(-1)).toMatchObject({ phase: "confirmation", skippedFiles: [] });
-    expect(vault.paths()).toEqual([]);
-    decide(new Map([[bad, "skip"]]));
-    expect(await syncing).toBe(true);
-    expect(vault.text("normal.md")).toBe("normal");
-    expect(settings.filterRules).toEqual(originalRules);
-    expect(statuses.at(-1)).toMatchObject({ phase: "idle", message: "同步完成，已跳过 1 个文件", pendingFiles: [] });
-
-    const choose = vi.fn(async () => undefined);
-    expect(await engine.synchronize(false, undefined, choose)).toBe(false);
-    expect(choose).toHaveBeenCalledOnce();
-    expect(statuses.at(-1)?.phase).toBe("paused");
-  });
-
-  it("accepts mixed skip and saved permanent-ignore choices without affecting cloud files", async () => {
-    const { vault, cloud, engine, settings, statuses } = await harness();
-    const skipped = `${"文".repeat(86)}.md`;
-    const ignored = `${"长".repeat(86)}.md`;
-    for (const path of [skipped, ignored]) await cloud.putFile(`/Obsidian/${path}`, "content");
-    await cloud.putFile("/Obsidian/normal.md", "normal");
-    expect(await engine.synchronize(false, async tasks => new Set(tasks.map(task => task.id)), async () => {
-      settings.filterRules = [...settings.filterRules, { id: "ignore-long", enabled: true, action: "exclude", pattern: `/${ignored}`, caseSensitive: false }];
-      return new Map([[skipped, "skip" as const], [ignored, "ignore" as const]]);
-    })).toBe(true);
-    expect(statuses.at(-1)?.message).toBe("同步完成，已跳过 1 个文件");
-    expect(statuses.at(-1)?.skippedFiles).toEqual([expect.objectContaining({ path: skipped })]);
-    expect(vault.text("normal.md")).toBe("normal");
-    for (const path of [skipped, ignored]) expect(cloud.text(`/Obsidian/${path}`)).toBe("content");
-    const choose = vi.fn(async (files: readonly { path: string }[]) => {
-      expect(files.map(file => file.path)).toEqual([skipped]);
-      return new Map([[skipped, "skip" as const]]);
-    });
-    await engine.synchronize(false, undefined, choose);
-    expect(choose).toHaveBeenCalledOnce();
-  });
-
-  it("releases a pending file decision immediately when synchronization is cancelled", async () => {
+  it("keeps automatic skips visible for retry or permanent ignore", async () => {
     const { cloud, engine, statuses } = await harness();
-    await cloud.putFile(`/Obsidian/${"文".repeat(86)}.md`, "content");
-    let ready!: () => void;
-    const waiting = new Promise<void>(resolve => { ready = resolve; });
-    const syncing = engine.synchronize(false, undefined, async () => {
-      ready();
-      return new Promise(() => undefined);
-    });
-    await waiting;
-    engine.cancel();
-    expect(await syncing).toBe(false);
-    expect(engine.isRunning()).toBe(false);
-    expect(statuses.at(-1)).toMatchObject({ phase: "paused", pendingFiles: [], skippedFiles: [] });
+    const bad = `${"文".repeat(86)}.md`;
+    await cloud.putFile(`/Obsidian/${bad}`, "content");
+    await synchronize(engine);
+    expect(statuses.at(-1)?.skippedFiles).toContainEqual(expect.objectContaining({
+      path: bad, canIgnore: true, source: "remote",
+    }));
+    expect(statuses.at(-1)?.pendingFiles).toEqual([]);
   });
 
-  it("cancels the run when any incompatible file remains undecided", async () => {
-    const { vault, cloud, engine, statuses } = await harness();
-    await cloud.putFile(`/Obsidian/${"文".repeat(86)}.md`, "content");
-    await cloud.putFile("/Obsidian/normal.md", "normal");
-    expect(await engine.synchronize(false, async tasks => new Set(tasks.map(task => task.id)), async () => new Map())).toBe(false);
-    expect(statuses.at(-1)?.phase).toBe("paused");
-    expect(vault.paths()).toEqual([]);
-  });
-
-  it("skips an Android remote filename over 255 bytes only after confirmation while syncing other files", async () => {
+  it("automatically skips an Android remote filename over 255 bytes while syncing other files", async () => {
     const { vault, cloud, engine, settings, db, statuses } = await harness();
     const bad = `${"文".repeat(86)}.md`;
     await cloud.putFile(`/Obsidian/${bad}`, "too long");

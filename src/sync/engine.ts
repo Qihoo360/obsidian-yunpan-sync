@@ -390,35 +390,15 @@ export class SyncEngine {
     }
   }
 
-  private async confirmIncompatibleFiles(confirm?: ConfirmIncompatibleFiles): Promise<void> {
+  private async confirmIncompatibleFiles(_confirm?: ConfirmIncompatibleFiles): Promise<void> {
     if (!this.skippedIncompatibleRemote.size) return;
     const files: SkippedFile[] = [...this.skippedIncompatibleRemote.values()].map(file => ({ ...file, source: "remote", canIgnore: true }));
     this.incompatiblePrompted = true;
-    this.emit("confirmation", "部分云端文件无法下载，请选择处理方式");
-    if (!confirm) throw new SyncCancelledError("存在无法下载的云端文件，请选择处理方式");
-    this.throwIfCancelled();
-    const signal = this.cancellation!.signal;
-    let abort!: () => void;
-    const cancelled = new Promise<undefined>(resolve => { abort = () => resolve(undefined); });
-    signal.addEventListener("abort", abort, { once: true });
-    let decisions: ReadonlyMap<string, IncompatibleFileChoice> | undefined;
-    try { decisions = await this.work.waitFor(() => Promise.race([confirm(files, signal), cancelled])); }
-    finally { signal.removeEventListener("abort", abort); }
-    this.throwIfCancelled();
-    if (!decisions || files.some(file => !["skip", "ignore"].includes(decisions.get(file.path) ?? ""))) {
-      throw new SyncCancelledError("已取消本轮同步");
-    }
-    // Permanent exclusions are saved by the UI before it confirms that choice.
-    this.runSettings!.filterRules = this.settings().filterRules.map(rule => ({ ...rule }));
-    this.compiledFilter = undefined;
-    for (const file of files) {
-      const choice = decisions.get(file.path)!;
-      if (choice === "ignore" && !explainFilterIgnoredPath(file.path, this.pathFilter())) {
-        throw new Error("忽略规则未保存，请重新选择处理方式");
-      }
-      this.incompatibleChoices.set(pathKey(file.path), choice);
-    }
-    this.emit("compare", "正在检查需要同步的文件…");
+    // An incompatible remote path must not block unrelated synchronization.
+    // Protect it from delete/rewrite planning, mark it as skipped for this run,
+    // and leave the permanent-ignore/retry actions available in the status UI.
+    for (const file of files) this.incompatibleChoices.set(pathKey(file.path), "skip");
+    this.emit("skip", `已自动跳过 ${files.length} 个无法下载的云端文件，其他文件继续同步`);
   }
 
   private async currentQuota(): Promise<SyncQuota> {
