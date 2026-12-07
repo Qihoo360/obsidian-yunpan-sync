@@ -1,10 +1,17 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
+import { Platform } from "obsidian";
 import { DEFAULT_SETTINGS, FILE_SIZE_MB, normalizeSettings, validFileSizeRange } from "../src/settings.js";
 import { fileSizeExclusion, ProtectedPaths } from "../src/sync/file-policy.js";
 import { shouldIgnorePath, validateWindowsPathSegment } from "../src/domain/paths.js";
 const ignored = (path: string, settings: ReturnType<typeof normalizeSettings>) => shouldIgnorePath(path, { filterRules: settings.filterRules });
 
 describe("file size policy and mobile defaults", () => {
+  afterEach(() => {
+    Platform.isAndroidApp = false;
+    Platform.isMobileApp = false;
+    Platform.isIosApp = false;
+    Platform.isDesktopApp = true;
+  });
   it.each([0, 1, 30 * FILE_SIZE_MB])("includes size boundary %s", size => {
     expect(fileSizeExclusion(size, DEFAULT_SETTINGS)).toBeUndefined();
   });
@@ -51,12 +58,28 @@ describe("file size policy and mobile defaults", () => {
     expect(paths.has("folder/note.md")).toBe(false);
     expect(paths.has("folder-other", true)).toBe(false);
   });
+  it("protects historical aliases and their ancestors without adding visible skip records", () => {
+    const paths = new ProtectedPaths();
+    paths.add("current.md", "device limit", "remote", 7);
+    paths.markCanIgnore("current.md");
+    paths.protect("old/folder");
+    paths.protect("/");
+    expect(paths.has("OLD/folder/child.md")).toBe(true);
+    expect(paths.has("old", true)).toBe(true);
+    expect(paths.has("old/sibling.md")).toBe(false);
+    expect(paths.entries()).toEqual([{ path: "current.md", reason: "device limit", source: "remote", size: 7, canIgnore: true }]);
+    paths.add("old/folder", "independent exclusion", "local");
+    paths.protect("current.md");
+    expect(paths.entries()).toHaveLength(2);
+    expect(paths.has("current.md")).toBe(true);
+  });
   it("merges local and remote skip sources and ignores the vault root", () => {
     const paths = new ProtectedPaths();
     paths.add("/", "根目录不参与同步", "local");
     paths.add("docs/file.md", "本地大小限制", "local");
+    paths.markCanIgnore("docs/file.md");
     paths.add("docs/file.md", "云端大小限制", "remote");
-    expect(paths.entries()).toEqual([{ path: "docs/file.md", reason: "本地大小限制；云端大小限制", source: "both" }]);
+    expect(paths.entries()).toEqual([{ path: "docs/file.md", reason: "本地大小限制；云端大小限制", source: "both", canIgnore: true }]);
     expect(paths.has("docs/file.md")).toBe(true);
     expect(paths.has("other.md")).toBe(false);
   });
@@ -75,10 +98,20 @@ describe("file size policy and mobile defaults", () => {
     paths.add("file.md", "larger", "remote", 2048);
     expect(paths.entries()[0]?.size).toBe(0);
   });
-  it("checks both UTF-16 length and filesystem UTF-8 bytes", () => {
+  it("uses the character limit on desktop and iOS-style filesystems", () => {
+    Platform.isDesktopApp = true;
     expect(() => validateWindowsPathSegment("a".repeat(255))).not.toThrow();
-    expect(() => validateWindowsPathSegment("a".repeat(256))).toThrow(/255/);
+    expect(() => validateWindowsPathSegment("a".repeat(256))).toThrow(/255 个字符/);
+    // macOS/APFS can create this name; its UTF-8 representation is longer than
+    // 255 bytes, but the filesystem limit is 255 characters.
+    expect(() => validateWindowsPathSegment("文".repeat(150) + ".md")).not.toThrow();
+  });
+
+  it("uses the 255-byte segment limit on Android", () => {
+    Platform.isAndroidApp = true;
+    Platform.isDesktopApp = false;
+    Platform.isMobileApp = true;
     expect(() => validateWindowsPathSegment("文".repeat(85))).not.toThrow();
-    expect(() => validateWindowsPathSegment("文".repeat(86))).toThrow(/255 字节/);
+    expect(() => validateWindowsPathSegment("文".repeat(86))).toThrow(/Android.*255 字节/);
   });
 });

@@ -756,7 +756,7 @@ describe("task runner", () => {
     expect(db.listPendingTasks().map((task) => [task.kind, task.path, task.payload])).toEqual([
       ["local-rename", "old.md", expect.objectContaining({ destination: "new.md", conflict: true })],
       ["download", "new.md", expect.objectContaining({ remote: expect.objectContaining({ nid: "10" }) })],
-      ["upload", expect.stringMatching(/^old \(conflict-/), expect.objectContaining({ local, sourcePath: "old.md" })],
+      ["upload", expect.stringMatching(/^old \(冲突文件-/), expect.objectContaining({ local, sourcePath: "old.md" })],
     ]);
 
     const [protect, download] = db.listPendingTasks();
@@ -764,10 +764,10 @@ describe("task runner", () => {
     await downloadExecutor(engine)(download as Parameters<DownloadTaskExecutor>[0]);
 
     expect([...paths]).toContain("new.md");
-    expect([...paths].some((path) => path.startsWith("old (conflict-") && path.endsWith(").md"))).toBe(true);
+    expect([...paths].some((path) => path.startsWith("old (冲突文件-") && path.endsWith(").md"))).toBe(true);
     expect(db.listUnresolvedConflicts()).toHaveLength(1);
     expect(db.getBase("new.md")).toMatchObject({ nid: "10", hash: "remote" });
-    expect(db.listPendingTasks().some((task) => task.kind === "upload" && task.path.startsWith("old (conflict-"))).toBe(true);
+    expect(db.listPendingTasks().some((task) => task.kind === "upload" && task.path.startsWith("old (冲突文件-"))).toBe(true);
   });
 
   it("renames a local file, moves its baseline, and treats a persisted retry as idempotent", async () => {
@@ -826,6 +826,7 @@ describe("task runner", () => {
       [...paths].find((path) => path.toLocaleLowerCase("en-US") === candidate.toLocaleLowerCase("en-US"));
     const adapter = {
       exists: vi.fn(async (path: string) => Boolean(findPath(path))),
+      list: vi.fn(async () => ({ files: [...paths], folders: [] })),
       rename: vi.fn(async (source: string, destination: string) => {
         const actual = findPath(source);
         if (!actual) throw new Error(`missing ${source}`);

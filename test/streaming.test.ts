@@ -181,11 +181,12 @@ describe("bounded desktop file IO", () => {
 
   it.each(["hash", "disk", "cancel", "changed", "replace"])("keeps the target and removes temporary data after %s failure", async failure => {
     const { root, adapter } = await fixture();
-    await writeFile(join(root, "note.md"), "original");
+    const name = `${"长".repeat(84)}.md`;
+    await writeFile(join(root, name), "original");
     const SQL = await initSqlJs({ locateFile: () => "node_modules/sql.js/dist/sql-wasm.wasm" });
     const database = new SyncDatabase(new SQL.Database());
     if (failure === "disk") {
-      const probe = await open(join(root, "note.md"), "r");
+      const probe = await open(join(root, name), "r");
       const prototype = Object.getPrototypeOf(probe);
       await probe.close();
       vi.spyOn(prototype, "write").mockRejectedValue(new Error("ENOSPC"));
@@ -194,7 +195,7 @@ describe("bounded desktop file IO", () => {
       await sink.write(new TextEncoder().encode("new"));
       if (failure === "hash") throw new Error("hash mismatch");
       if (failure === "cancel") engine.cancel();
-      if (failure === "changed") await writeFile(join(root, "note.md"), "edited during download");
+      if (failure === "changed") await writeFile(join(root, name), "edited during download");
     } };
     const engine = new SyncEngine({ adapter, getAbstractFileByPath: () => null } as never,
       database, {} as never, {} as never, downloader as never, () => DEFAULT_SETTINGS, "account", () => undefined);
@@ -205,21 +206,22 @@ describe("bounded desktop file IO", () => {
         return original(source, destination);
       };
     }
-    const originalStat = await adapter.stat("note.md");
-    const task = { id: "download", kind: "download", path: "note.md", payload: {
+    const originalStat = await adapter.stat(name);
+    const task = { id: "download", kind: "download", path: name, payload: {
       local: { kind: "file", size: originalStat!.size, mtime: originalStat!.mtime }, remote: { kind: "file", size: 3, mtime: 1 } } };
     await expect((engine as unknown as { download(task: unknown): Promise<void> }).download(task)).rejects.toThrow();
-    expect(await readFile(join(root, "note.md"), "utf8")).toBe(failure === "changed" ? "edited during download" : "original");
+    expect(await readFile(join(root, name), "utf8")).toBe(failure === "changed" ? "edited during download" : "original");
     const fs = await import("node:fs/promises");
-    expect(await fs.readdir(root)).toEqual(["note.md"]);
-    expect(database.getBase("note.md")).toBeUndefined();
+    expect(await fs.readdir(root)).toEqual([name]);
+    expect(database.getBase(name)).toBeUndefined();
     database.close();
   });
 
   it("publishes a verified desktop download through the adapter and preserves its mtime", async () => {
     const { root, adapter } = await fixture();
-    await writeFile(join(root, "note.md"), "original");
-    const before = (await adapter.stat("note.md"))!;
+    const name = `${"长".repeat(84)}.md`;
+    await writeFile(join(root, name), "original");
+    const before = (await adapter.stat(name))!;
     const bytes = new TextEncoder().encode("# Downloaded\n");
     const hash = (await cloudFileHashes(bytes)).fileHash;
     const SQL = await initSqlJs({ locateFile: () => "node_modules/sql.js/dist/sql-wasm.wasm" });
@@ -230,12 +232,12 @@ describe("bounded desktop file IO", () => {
     const engine = new SyncEngine({ adapter, getAbstractFileByPath: () => null } as never,
       database, {} as never, {} as never, downloader, () => DEFAULT_SETTINGS, "account", () => undefined);
     const remote = { kind: "file", size: bytes.length, hash, mtime: 1_700_000_000 };
-    const task = { id: "download", path: "note.md", payload: { remote,
+    const task = { id: "download", path: name, payload: { remote,
       local: { kind: "file", size: before.size, mtime: before.mtime } } };
     await (engine as unknown as { download(task: unknown): Promise<void> }).download(task);
-    expect(await readFile(join(root, "note.md"), "utf8")).toBe("# Downloaded\n");
-    expect((await adapter.stat("note.md"))!.mtime).toBe(remote.mtime * 1000);
-    expect(database.getBase("note.md")).toMatchObject(remote);
+    expect(await readFile(join(root, name), "utf8")).toBe("# Downloaded\n");
+    expect((await adapter.stat(name))!.mtime).toBe(remote.mtime * 1000);
+    expect(database.getBase(name)).toMatchObject(remote);
     expect(adapter.writeBinary.mock.calls.every(([path]) => path.startsWith(".yunpan-sync/downloads/") && path.endsWith(".part"))).toBe(true);
     database.close();
   });

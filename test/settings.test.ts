@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { DEFAULT_SETTINGS, ensureDeviceId, normalizeSettings, pollIntervalMs } from "../src/settings.js";
+import { DEFAULT_SETTINGS, createDefaultDeviceName, ensureDeviceId, normalizeSettings, pollIntervalMs } from "../src/settings.js";
 
 describe("plugin settings", () => {
   it("defaults fresh installs to automatic production sync", () => {
@@ -64,6 +64,13 @@ describe("plugin settings", () => {
       { id: "custom", enabled: false, pattern: "**/*.PDF", action: "exclude", caseSensitive: true },
     ]);
     expect(normalized.filterRules).not.toBe(DEFAULT_SETTINGS.filterRules);
+  });
+
+  it("creates a distinct default device name and preserves an explicit name", () => {
+    expect(createDefaultDeviceName("device-abc123", false)).toBe("桌面设备-abc123");
+    expect(createDefaultDeviceName("device-abc123", true, "Pixel 8")).toBe("Pixel 8-abc123");
+    expect(normalizeSettings({ deviceName: "  我的电脑  " }).deviceName).toBe("我的电脑");
+    expect(normalizeSettings({ deviceName: "Obsidian" }).deviceName).toBe("Obsidian");
   });
 
   it("creates a device id once and preserves it across settings loads", () => {

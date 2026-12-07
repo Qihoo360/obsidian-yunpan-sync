@@ -45,7 +45,15 @@ export interface SyncTask extends NewSyncTask {
   lastError?: string;
 }
 
-export interface SyncConflict {
+export interface ConflictMetadata {
+  sourcePath?: string;
+  kind?: "file" | "directory";
+  deviceName?: string;
+  namedAt?: number;
+  nameShortened?: boolean;
+}
+
+export interface SyncConflict extends ConflictMetadata {
   id: number;
   originalPath: string;
   conflictPath: string;
@@ -137,6 +145,14 @@ export class SyncDatabase {
         ALTER TABLE remote_nodes_v1 RENAME TO remote_nodes;
         CREATE INDEX remote_nodes_path ON remote_nodes(path);
         PRAGMA user_version = 1;
+        COMMIT;
+      `);
+    }
+    if (schemaVersion < 2) {
+      this.db.run(`
+        BEGIN IMMEDIATE;
+        ALTER TABLE conflicts ADD COLUMN metadata TEXT NOT NULL DEFAULT '{}';
+        PRAGMA user_version = 2;
         COMMIT;
       `);
     }
@@ -579,9 +595,9 @@ export class SyncDatabase {
     this.db.run("UPDATE tasks SET payload=$payload WHERE id=$id", { $id: id, $payload: JSON.stringify(payload) });
   }
 
-  updateTaskPlan(id: string, nid: string | undefined, payload: unknown): void {
-    this.db.run("UPDATE tasks SET nid=$nid,payload=$payload WHERE id=$id", {
-      $id: id, $nid: nid ?? null, $payload: JSON.stringify(payload),
+  updateTaskPlan(id: string, nid: string | undefined, payload: unknown, path?: string): void {
+    this.db.run(`UPDATE tasks SET nid=$nid,payload=$payload${path === undefined ? "" : ",path=$path"} WHERE id=$id`, {
+      $id: id, $nid: nid ?? null, $payload: JSON.stringify(payload), ...(path === undefined ? {} : { $path: normalizeVaultPath(path) }),
     });
   }
 
@@ -627,19 +643,20 @@ export class SyncDatabase {
     });
   }
 
-  recordConflict(originalPath: string, conflictPath: string): void {
-    this.db.run(`INSERT INTO conflicts(original_path,conflict_path,created_at,resolved)
-      SELECT $original,$conflict,$at,0 WHERE NOT EXISTS (SELECT 1 FROM conflicts WHERE conflict_path=$conflict)`, {
-      $original: originalPath, $conflict: conflictPath, $at: Date.now(),
+  recordConflict(originalPath: string, conflictPath: string, metadata: ConflictMetadata = {}): void {
+    this.db.run(`INSERT INTO conflicts(original_path,conflict_path,created_at,resolved,metadata)
+      SELECT $original,$conflict,$at,0,$metadata WHERE NOT EXISTS (SELECT 1 FROM conflicts WHERE conflict_path=$conflict)`, {
+      $original: originalPath, $conflict: conflictPath, $at: Date.now(), $metadata: JSON.stringify(metadata),
     });
   }
 
   listUnresolvedConflicts(): SyncConflict[] {
-    const query = this.db.exec("SELECT id,original_path,conflict_path,created_at FROM conflicts WHERE resolved=0 ORDER BY created_at DESC,id DESC")[0];
+    const query = this.db.exec("SELECT id,original_path,conflict_path,created_at,metadata FROM conflicts WHERE resolved=0 ORDER BY created_at DESC,id DESC")[0];
     if (!query) return [];
     return query.values.map((values) => {
       const row = Object.fromEntries(query.columns.map((column, index) => [column, values[index]]));
-      return { id: Number(row.id), originalPath: String(row.original_path),
+      const metadata = JSON.parse(String(row.metadata)) as ConflictMetadata;
+      return { ...metadata, id: Number(row.id), originalPath: String(row.original_path),
         conflictPath: String(row.conflict_path), createdAt: Number(row.created_at) };
     });
   }

@@ -73,10 +73,12 @@
 
 当本地和云端从同一同步基线开始都发生变化时，插件不会静默覆盖本地内容：
 
-1. 本地版本会被保存为 `文件名 (conflict-设备名-时间).扩展名`。
+1. 本地文件会被保存为 `文件名 (冲突文件-设备名-YYYYMMDD-HHmmss).扩展名`，文件夹为 `文件夹名 (冲突文件夹-设备名-YYYYMMDD-HHmmss)`；时间采用设备本地时区。
+   名称超长时，保留原名称的首尾、完整扩展名，并加入原路径的 8 位短哈希；中文后缀和重名序号一并计入 255 字节及 255 个 UTF-16 编码单元的限制。完整原始路径保存在本机冲突记录中，状态面板会提示名称已缩短。
 2. 云端版本会写回原路径；如果云端已经删除该文件，则原路径会按云端状态删除。
 3. 冲突副本会继续参与后续同步。
 4. 可在右侧同步状态面板中打开原文件和冲突副本，并在检查后标记为已处理。
+5. 已有英文 `conflict` 副本和已保存目标路径的任务继续沿用原名称。无法生成合规名称、目录子项路径检查失败或副本保存失败时，保留本地内容并报告错误，阻止依赖保存成功的覆盖或删除。
 
 ### 文件范围与过滤
 
@@ -173,10 +175,12 @@ Going offline temporarily interrupts synchronization without disabling automatic
 
 When both local and remote content have changed since the same baseline, the plugin does not silently overwrite the local version:
 
-1. The local version is saved as `name (conflict-device-timestamp).ext`.
+1. Local files are saved as `name (冲突文件-device-YYYYMMDD-HHmmss).ext`; folders use `name (冲突文件夹-device-YYYYMMDD-HHmmss)`. Timestamps use the device timezone.
+   Long names retain their beginning, ending and full extension, with an 8-digit path hash. The suffix and collision sequence count toward both the 255-byte and 255-UTF-16-unit segment budgets. The complete original path is retained in the local conflict record, and the status panel indicates shortened names.
 2. The cloud version is written to the original path. If the cloud copy was deleted, the original path follows that remote deletion.
 3. The conflict copy remains part of future synchronization.
 4. Use the right-side sync status view to open both files and mark the conflict as resolved after review.
+5. Existing English `conflict` copies and tasks with persisted destination paths keep their names. If naming, descendant path checks or preservation fail, local content is retained and dependent replacements or deletions are blocked.
 
 ### Scope and Filters
 

@@ -32,6 +32,10 @@ export interface StatusViewOwner {
   retryTask(id: string): Promise<void>;
   removeFailedTask(id: string): Promise<void>;
   ignoreTask(id: string): Promise<void>;
+  skipIncompatiblePath(path: string): void;
+  cancelIncompatibleFiles(): void;
+  retrySkippedPath(path: string): Promise<void>;
+  ignoreSkippedPath(path: string): Promise<void>;
   resolveConflict(id: number): Promise<void>;
   hasVaultFile(path: string): Promise<boolean>;
   openVaultPath(path: string): Promise<void>;
@@ -45,6 +49,7 @@ export class YunpanStatusView extends ItemView {
   private pages = new Map<string, number>();
   private readonly transferList = new TransferList();
   private readonly skippedList = new SkippedFilesList();
+  private readonly pendingFilesList = new SkippedFilesList();
   private summaryEl?: HTMLElement;
   private controlsEl?: HTMLElement;
   private controlsKey?: string;
@@ -196,7 +201,15 @@ export class YunpanStatusView extends ItemView {
         }
       }
     }
-    this.skippedList.render(container, status.skippedFiles, this.query, () => this.render());
+    this.pendingFilesList.render(container, status.pendingFiles, "", () => this.render(), {
+      skip: path => this.owner.skipIncompatiblePath(path),
+      ignore: path => void this.owner.ignoreSkippedPath(path),
+      cancel: () => this.owner.cancelIncompatibleFiles(),
+    }, true);
+    this.skippedList.render(container, status.skippedFiles, this.query, () => this.render(), {
+      retry: path => void this.owner.retrySkippedPath(path),
+      ignore: path => void this.owner.ignoreSkippedPath(path),
+    });
 
     if (this.owner.conflicts.length) {
       container.createEl("h4", { text: "待处理冲突" });
@@ -205,6 +218,13 @@ export class YunpanStatusView extends ItemView {
         row.createDiv({ text: formatDisplayPath(conflict.originalPath), attr: pathDisplayAttributes(conflict.originalPath) });
         row.createDiv({ text: `已保留副本：${formatDisplayPath(conflict.conflictPath)}`, cls: "setting-item-description",
           attr: { title: `已保留副本：${conflict.conflictPath}`, "aria-label": `已保留副本：${conflict.conflictPath}` } });
+        if (conflict.sourcePath && conflict.sourcePath !== conflict.originalPath) {
+          row.createDiv({ text: `本地原路径：${formatDisplayPath(conflict.sourcePath)}`, cls: "setting-item-description",
+            attr: { title: conflict.sourcePath, "aria-label": conflict.sourcePath } });
+        }
+        if (conflict.nameShortened) {
+          row.createDiv({ text: "副本名称因长度限制已缩短，原始名称已保留在冲突记录中。", cls: "setting-item-description" });
+        }
         const actions = row.createDiv({ cls: "yunpan-sync-conflict-actions" });
         void this.renderOriginalAction(actions, conflict.originalPath, version);
         actions.createEl("button", { text: "打开冲突副本" })

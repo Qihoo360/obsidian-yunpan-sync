@@ -1,10 +1,10 @@
 import { TFile, TFolder, type TAbstractFile, type Vault } from "obsidian";
-import { buildConflictPath, explainIgnoredPath, joinRemotePath, normalizeVaultPath, remoteToVaultPath, shouldIgnorePath, WindowsPathError, compilePathFilter, validateWindowsPathSegment,
+import { buildConflictName, explainIgnoredPath, explainFilterIgnoredPath, joinRemotePath, normalizeFilterPath, normalizeVaultPath, remoteToFilterPath, remoteToVaultPath, shouldIgnorePath, mayIncludeDescendant, WindowsPathError, compilePathFilter, validateWindowsPathSegment,
   type PathFilterOptions } from "../domain/paths.js";
 import { planThreeWay, snapshotsEqual, type SyncSnapshot } from "../domain/planner.js";
 import { OpenApiError, type OpenApiMethod } from "../net/openapi-client.js";
 import type { PluginSettings } from "../settings.js";
-import { SyncDatabase, type RemoteNode, type SyncTask } from "../storage/database.js";
+import { SyncDatabase, type RemoteNode, type SyncTask, type ConflictMetadata } from "../storage/database.js";
 import type { UploadMachine } from "../transfer/upload.js";
 import type { DownloadMachine } from "../transfer/download.js";
 import { hashSource } from "../transfer/hashes.js";
@@ -25,8 +25,11 @@ interface Api { call<T>(method: OpenApiMethod, input: Record<string, string | nu
 export interface EngineStatus { phase: string; message: string; queued: number; failed: number; completed?: number;
   operationTotal?: number; operationCompleted?: number;
   conflicts?: number; lastSuccess?: number; lastError?: string; failedTasks?: SyncTask[]; fileFailures?: SyncFileFailure[];
-  warnings?: string[]; restriction?: SyncRestriction; diagnostics?: SyncDiagnostics; skippedFiles?: SkippedFile[] }
+  warnings?: string[]; restriction?: SyncRestriction; diagnostics?: SyncDiagnostics; skippedFiles?: SkippedFile[]; pendingFiles?: SkippedFile[] }
 export interface SyncFileFailure { id?: string; source?: "local" | "remote"; nid?: string; path: string; error: Error & { characters?: readonly string[] } }
+export type IncompatibleFileChoice = "skip" | "ignore";
+export type ConfirmIncompatibleFiles = (files: readonly SkippedFile[], signal: AbortSignal) =>
+  Promise<ReadonlyMap<string, IncompatibleFileChoice> | undefined>;
 export type ConfirmSyncTasks = (tasks: readonly SyncTask[]) => Promise<ReadonlySet<string> | undefined>;
 
 export class SyncCancelledError extends Error {
@@ -46,6 +49,17 @@ function bytesBuffer(bytes: Uint8Array): ArrayBuffer {
 }
 
 interface PathSnapshot { path: string; snapshot: SyncSnapshot; sourcePath?: string; derivedFrom?: string }
+interface LocalDiskEntry { path: string; kind: "file" | "directory" }
+
+/**
+ * Temporary file next to `path` whose own name stays short (≈54 bytes) no matter how long the
+ * original name is, so a 200+ byte filename never pushes the temp name past the 255-byte limit.
+ * Matches TEMP_FILE_PATTERNS, so the scanner keeps ignoring it.
+ */
+function temporarySiblingPath(path: string, suffix: "part" | "rename"): string {
+  const slash = path.lastIndexOf("/");
+  return `${slash < 0 ? "" : path.slice(0, slash + 1)}.yunpan-sync-${crypto.randomUUID()}.${suffix}`;
+}
 function pathKey(path: string): string { return path.normalize("NFC").toLocaleLowerCase("en-US"); }
 function validateTaskPath(path: string): void {
   if (!path || normalizeVaultPath(path) !== path) throw new Error("旧任务路径需要重新检测");
@@ -59,6 +73,7 @@ interface LocalRenamePayload {
   conflict?: boolean;
   basePath?: string;
   conflictPath?: string;
+  conflictMetadata?: ConflictMetadata;
 }
 
 interface RemoteRenamePayload { destination: string; base?: SyncSnapshot; intermediatePath?: string }
@@ -86,6 +101,9 @@ export class SyncEngine {
   private lastError?: string;
   private readonly transfers = new TransferProgressTracker();
   private fileFailures: SyncFileFailure[] = [];
+  private incompatibleChoices = new Map<string, IncompatibleFileChoice>();
+  private incompatiblePrompted = false;
+  private skippedIncompatibleRemote = new Map<string, { path: string; nid: string; reason: string; size?: number }>();
   private pendingValidationFailures: SyncFileFailure[] = [];
   private cancelled = false;
   private stopReason = "同步已停止";
@@ -95,6 +113,10 @@ export class SyncEngine {
   private operationCompleted = 0;
   private warnings: string[] = [];
   private renameRefreshUsed = false;
+  private localRenameScopes: Array<{ source: string; destination: string; expires: number }> = [];
+  /** Canonical paths reported by the adapter for this run. Android can expose stale TFiles after a case-only rename. */
+  private localPathAliases = new Map<string, string>();
+  private staleLocalCache = new Set<string>();
   private restriction?: SyncRestriction;
   private readonly discardAfterPreflight = new Set<string>();
   private planTaskIndex = new Map<string, SyncTask>();
@@ -151,7 +173,7 @@ export class SyncEngine {
     this.lastError = undefined;
   }
 
-  async synchronize(rebuild = false, confirmTasks?: ConfirmSyncTasks): Promise<boolean> {
+  async synchronize(rebuild = false, confirmTasks?: ConfirmSyncTasks, confirmFiles?: ConfirmIncompatibleFiles): Promise<boolean> {
     if (this.running || this.settings().paused) return false;
     this.running = true;
     this.cancellation = new AbortController();
@@ -159,6 +181,9 @@ export class SyncEngine {
     this.runSettings = { ...this.settings(), filterRules: this.settings().filterRules.map(rule => ({ ...rule })) };
     this.protectedPaths = new ProtectedPaths();
     this.protectedNids.clear();
+    this.skippedIncompatibleRemote.clear();
+    this.incompatibleChoices.clear();
+    this.incompatiblePrompted = false;
     this.completed = 0;
     this.operationTotal = 0;
     this.operationCompleted = 0;
@@ -175,6 +200,8 @@ export class SyncEngine {
     this.restriction = undefined;
     this.discardAfterPreflight.clear();
     this.renameRefreshUsed = false;
+    this.localPathAliases.clear();
+    this.staleLocalCache.clear();
     this.transfers.reset();
     this.publishTransfers();
     const runId = crypto.randomUUID();
@@ -205,6 +232,7 @@ export class SyncEngine {
       this.throwIfCancelled();
       this.refreshForRetry = false;
       this.fileFailures = [];
+      this.skippedIncompatibleRemote.clear();
       this.protectedPaths = new ProtectedPaths();
       this.protectedNids.clear();
       for (const failure of indexer.failures) this.recordFileFailure(failure.path, failure.error, "远端目录暂不可同步", failure.nid);
@@ -229,6 +257,7 @@ export class SyncEngine {
       let appliedChanges = 0;
       this.emit("compare", "正在检查需要同步的文件…");
       await this.planTasks();
+      await this.confirmIncompatibleFiles(confirmFiles);
       this.pendingValidationFailures = [];
       const planned = this.pendingPlanTasks();
       const initialConfirmation = this.needsInitialConfirmation();
@@ -243,13 +272,16 @@ export class SyncEngine {
           return !parent || selected.has(parent);
         });
       }
-      await this.checkQuota(quota, selectedTasks);
+      selectedTasks = await this.checkQuota(quota, selectedTasks);
       this.operationTotal = selectedTasks.length;
       this.operationCompleted = 0;
       const selectedIds = new Set(selectedTasks.map(task => task.id));
       this.database.removeTasks([...this.discardAfterPreflight,
         ...planned.filter(task => !selectedIds.has(task.id)).map(task => task.id)]);
       this.discardAfterPreflight.clear();
+      // Explicit automatic repair revalidates retained failures through the same plan and quota checks.
+      // Keep task IDs/payloads (including a partially completed move) instead of deleting the history.
+      if (rebuild) for (const task of selectedTasks) this.database.retryTask(task.id);
       await this.checkpoint();
       if (this.needsInitialConfirmation()) {
         if (!confirmTasks && planned.length > 0) throw new Error("首次同步需要用户确认");
@@ -299,12 +331,11 @@ export class SyncEngine {
       if (this.fileFailures.length > 0) {
         this.lastError = `${this.fileFailureCount()} sync files failed`;
         this.emit("error", this.lastError);
-        
         return false;
       }
       this.lastSuccess = Date.now();
       this.database.setLastSuccessfulSync(this.lastSuccess);
-      this.emit("idle", syncCompletionMessage(appliedChanges));
+      this.emit("idle", syncCompletionMessage(appliedChanges, [...this.incompatibleChoices.values()].filter(choice => choice === "skip").length));
       
       return true;
     } catch (error) {
@@ -359,6 +390,37 @@ export class SyncEngine {
     }
   }
 
+  private async confirmIncompatibleFiles(confirm?: ConfirmIncompatibleFiles): Promise<void> {
+    if (!this.skippedIncompatibleRemote.size) return;
+    const files: SkippedFile[] = [...this.skippedIncompatibleRemote.values()].map(file => ({ ...file, source: "remote", canIgnore: true }));
+    this.incompatiblePrompted = true;
+    this.emit("confirmation", "部分云端文件无法下载，请选择处理方式");
+    if (!confirm) throw new SyncCancelledError("存在无法下载的云端文件，请选择处理方式");
+    this.throwIfCancelled();
+    const signal = this.cancellation!.signal;
+    let abort!: () => void;
+    const cancelled = new Promise<undefined>(resolve => { abort = () => resolve(undefined); });
+    signal.addEventListener("abort", abort, { once: true });
+    let decisions: ReadonlyMap<string, IncompatibleFileChoice> | undefined;
+    try { decisions = await this.work.waitFor(() => Promise.race([confirm(files, signal), cancelled])); }
+    finally { signal.removeEventListener("abort", abort); }
+    this.throwIfCancelled();
+    if (!decisions || files.some(file => !["skip", "ignore"].includes(decisions.get(file.path) ?? ""))) {
+      throw new SyncCancelledError("已取消本轮同步");
+    }
+    // Permanent exclusions are saved by the UI before it confirms that choice.
+    this.runSettings!.filterRules = this.settings().filterRules.map(rule => ({ ...rule }));
+    this.compiledFilter = undefined;
+    for (const file of files) {
+      const choice = decisions.get(file.path)!;
+      if (choice === "ignore" && !explainFilterIgnoredPath(file.path, this.pathFilter())) {
+        throw new Error("忽略规则未保存，请重新选择处理方式");
+      }
+      this.incompatibleChoices.set(pathKey(file.path), choice);
+    }
+    this.emit("compare", "正在检查需要同步的文件…");
+  }
+
   private async currentQuota(): Promise<SyncQuota> {
     if (this.loadQuota) return this.loadQuota();
     return normalizeAccountProfile(await this.api.call<Record<string, unknown>>("User.getUserDetail", {}), this.settings().ownerQid);
@@ -382,17 +444,67 @@ export class SyncEngine {
     return tasks.filter(task => !this.discardAfterPreflight.has(task.id));
   }
 
-  private async checkQuota(quota: SyncQuota, tasks: readonly SyncTask[]): Promise<void> {
+  private async checkQuota(quota: SyncQuota, tasks: readonly SyncTask[]): Promise<SyncTask[]> {
     const current: SyncTask[] = [];
     for (const task of tasks) {
       await this.work.step();
-      const payload = task.payload as { sourcePath?: string; local?: SyncSnapshot };
-      if (task.kind !== "upload") { current.push(task); continue; }
-      const stat = await this.vault.adapter.stat(payload.sourcePath ?? task.path);
-      current.push({ ...task, payload: { ...payload, local: stat?.type === "file"
-        ? { ...payload.local, kind: "file", size: stat.size } : undefined } });
+      const payload = task.payload as {
+        sourcePath?: string;
+        local?: SyncSnapshot;
+        remote?: SyncSnapshot;
+        conflict?: boolean;
+        conflictPlanned?: boolean;
+      };
+      const isConflictUpload = (task.kind === "download" || task.kind === "local-rename") &&
+        payload.conflict === true && !payload.conflictPlanned;
+      if (task.kind !== "upload" && !isConflictUpload) {
+        current.push(task);
+        continue;
+      }
+
+      // Re-read the live file immediately before the quota check. This repairs
+      // stale snapshots left by a rename, a conflict split, or a mobile cache
+      // refresh without asking the user to delete a task.
+      const sourcePath = payload.sourcePath ?? task.path;
+      const stat = await this.vault.adapter.stat(sourcePath);
+      if (task.kind === "upload") {
+        if (stat?.type !== "file") {
+          // The source disappeared after planning. Drop only this obsolete
+          // upload; the next scan will create the correct delete/download
+          // action if the path still needs attention.
+          this.discardAfterPreflight.add(task.id);
+          continue;
+        }
+        current.push({ ...task, payload: { ...payload, local: { ...payload.local, kind: "file", size: stat.size } } });
+        continue;
+      }
+
+      if (payload.local?.kind === "directory") {
+        // Directory bytes are represented by child upload tasks. Keep the
+        // structural task in the plan without trying to invent a directory
+        // size.
+        current.push(task);
+        continue;
+      }
+      if (stat?.type === "file") {
+        current.push({ ...task, payload: { ...payload, local: { ...payload.local, kind: "file", size: stat.size } } });
+      } else if (task.kind === "download") {
+        // The local side was removed while planning. There is no local copy
+        // left to upload, so download the remote version normally.
+        current.push({ ...task, payload: { ...payload, local: undefined } });
+      } else {
+        // A local-rename conflict whose source disappeared is stale. Let the
+        // next plan derive the current state instead of retrying a dead path.
+        this.discardAfterPreflight.add(task.id);
+      }
     }
     assertSyncQuota(quota, current);
+    return tasks.filter(task => !this.discardAfterPreflight.has(task.id));
+  }
+
+  skippedRemoteFile(path: string): { path: string; reason: string; nid: string; size?: number } | undefined {
+    const normalized = path.normalize("NFC").replace(/^\/+/, "").replace(/\/{2,}/g, "/");
+    return [...this.skippedIncompatibleRemote.values()].find(item => item.path.normalize("NFC").toLocaleLowerCase("en-US") === normalized.toLocaleLowerCase("en-US"));
   }
 
   retryFailed(): number {
@@ -423,6 +535,14 @@ export class SyncEngine {
   recordRename(source: string, destination: string): void {
     const normalizedSource = normalizeVaultPath(source);
     const normalizedDestination = normalizeVaultPath(destination);
+    this.localRenameScopes = this.localRenameScopes.filter(scope => scope.expires > Date.now());
+    if (this.localRenameScopes.some(scope => (normalizedSource === scope.source || normalizedSource.startsWith(`${scope.source}/`)) &&
+      normalizedDestination === `${scope.destination}${normalizedSource.slice(scope.source.length)}`)) return;
+    const pending = this.database.listPendingTasks();
+    // Folder rename notifications can arrive before or after notifications for its children.
+    if (pending.some(task => (task.kind === "rename" || task.kind === "move") &&
+      (task.payload as RemoteRenamePayload).base?.kind === "directory" && normalizedSource.startsWith(`${task.path}/`) &&
+      normalizedDestination === `${(task.payload as RemoteRenamePayload).destination}${normalizedSource.slice(task.path.length)}`)) return;
     const filter = this.pathFilter();
     if (shouldIgnorePath(normalizedSource, filter) || shouldIgnorePath(normalizedDestination, filter) ||
       this.database.consumeSuppression(normalizedSource)) return;
@@ -432,6 +552,9 @@ export class SyncEngine {
     const base = previous ? (previous.payload as RemoteRenamePayload).base ?? this.database.getBase(previous.path)
       : this.database.getBase(normalizedSource);
     this.database.transaction(() => {
+      this.database.removeTasks(pending.filter(task => (task.kind === "rename" || task.kind === "move") &&
+        task.path.startsWith(`${normalizedSource}/`) && (task.payload as RemoteRenamePayload).destination ===
+          `${normalizedDestination}${task.path.slice(normalizedSource.length)}`).map(task => task.id));
       this.database.relocateTasks(normalizedSource, normalizedDestination);
       if (!base && !previous) return;
       const original = previous?.path ?? normalizedSource;
@@ -464,14 +587,53 @@ export class SyncEngine {
 
   private async reconcileLocalRenames(): Promise<void> {
     await this.bindKnownRenameIdentities();
-    for (const task of this.database.listPendingTasks()) {
+    await this.retireCoveredRenames();
+    const ordered = await cooperativeSort(this.pendingPlanTasks(),
+      (left, right) => left.path.split("/").length - right.path.split("/").length, this.work);
+    for (const task of ordered) {
       if (this.discardAfterPreflight.has(task.id) || this.taskProtected(task)) continue;
       if (task.kind !== "rename" && task.kind !== "move") continue;
       const resolution = await this.renameResolution(task);
       if (resolution === "execute") continue;
-      if (resolution) this.database.replacePendingTask(task.id, resolution);
-      else this.discardAfterPreflight.add(task.id);
+      if (resolution) {
+        this.database.replacePendingTask(task.id, resolution);
+        if ((resolution.payload as LocalRenamePayload).local?.kind === "directory") await this.retireCoveredRenames();
+      } else this.discardAfterPreflight.add(task.id);
       await this.checkpoint();
+    }
+  }
+
+  /** A preserved directory owns its entire local tree, including child rename intents. */
+  private async retireCoveredRenames(): Promise<void> {
+    const tasks = this.pendingPlanTasks();
+    const remote = await this.remoteMap();
+    const remoteByNid = new Map([...remote.values()].map(entry => [entry.snapshot.nid, entry]));
+    const trees: Array<{ sources: string[]; destination: string; owner?: string }> = [];
+    for (const parent of tasks) {
+      const payload = parent.payload as LocalRenamePayload;
+      if (parent.kind === "local-rename" && payload.conflict && payload.local?.kind === "directory") {
+        trees.push({ sources: [parent.path, ...(payload.conflictPath ? [payload.conflictPath] : [])],
+          destination: payload.destination, owner: parent.id });
+      }
+    }
+    // Older versions may have completed the parent while leaving failed child intents.
+    for (const conflict of this.database.listUnresolvedConflicts()) {
+      if (remote.get(pathKey(conflict.originalPath))?.snapshot.kind === "directory") {
+        trees.push({ sources: [conflict.conflictPath], destination: conflict.originalPath });
+      }
+    }
+    for (const tree of trees) {
+      for (const child of tasks) {
+        await this.work.step();
+        if (child.id === tree.owner || !["rename", "move", "local-rename"].includes(child.kind)) continue;
+        const childPayload = child.payload as LocalRenamePayload;
+        const localPath = child.kind === "local-rename" ? child.path : childPayload.destination;
+        const withinLocalTree = tree.sources.some(root => pathKey(localPath).startsWith(`${pathKey(root)}/`));
+        const node = child.nid ? remoteByNid.get(child.nid) : undefined;
+        if (withinLocalTree && node && pathKey(node.path).startsWith(`${pathKey(tree.destination)}/`)) {
+          this.discardAfterPreflight.add(child.id);
+        }
+      }
     }
   }
 
@@ -495,11 +657,9 @@ export class SyncEngine {
     }
     const stat = await this.vault.adapter.stat(destination);
     const localKind = stat?.type === "folder" ? "directory" : stat?.type === "file" ? "file" : undefined;
-    if ((base && base.kind !== current.snapshot.kind) || (localKind && localKind !== current.snapshot.kind)) {
-      throw new Error(`重命名对象类型冲突: ${destination}`);
-    }
-    if (current.path === task.path || current.path === payload.intermediatePath) return "execute";
-    if (pathKey(current.path) === pathKey(destination)) {
+    const typeConflict = (base && base.kind !== current.snapshot.kind) || (localKind && localKind !== current.snapshot.kind);
+    if (!typeConflict && (current.path === task.path || current.path === payload.intermediatePath)) return "execute";
+    if (!typeConflict && current.path === destination) {
       this.database.moveBase(task.path, destination);
       if (base) this.database.putBase(destination, { ...base, nid: current.snapshot.nid });
       return undefined;
@@ -507,11 +667,8 @@ export class SyncEngine {
     const local = await this.scanLocal();
     const localEntry = local.get(pathKey(destination));
     if (!localEntry) throw new Error(`本地重命名目标不存在: ${destination}`);
-    if (await this.destinationOccupied(local, pathKey(destination), pathKey(current.path))) {
+    if (pathKey(destination) !== pathKey(current.path) && await this.destinationOccupied(local, pathKey(destination), pathKey(current.path))) {
       throw new Error(`Local rename destination already exists: ${current.path}`);
-    }
-    if ((base && localEntry.snapshot.kind !== base.kind) || localEntry.snapshot.kind !== current.snapshot.kind) {
-      throw new Error(`重命名对象类型冲突: ${destination}`);
     }
     return { ...task, kind: "local-rename", path: destination, nid: current.snapshot.nid, nextRunAt: 0,
       payload: { destination: current.path, basePath: task.path, base,
@@ -527,11 +684,17 @@ export class SyncEngine {
     const displayMessage = phase === "error" && failureCount > 0 && !this.restriction ? "部分文件同步失败" : message;
     this.stageMessage = displayMessage;
     
+    const incompatiblePaths = new Set([...this.skippedIncompatibleRemote.values()].map(file => pathKey(file.path)));
     this.report({ phase, message: displayMessage, queued: counts.queued, failed: failureCount, completed: this.completed,
       operationTotal: this.operationTotal, operationCompleted: this.operationCompleted,
       conflicts: this.database.unresolvedConflictCount(), lastSuccess: this.lastSuccess, lastError: this.lastError,
       failedTasks, fileFailures: this.visibleFileFailures(), warnings: [...this.warnings], restriction: this.restriction,
-      skippedFiles: this.protectedPaths.entries(),
+      skippedFiles: this.protectedPaths.entries().filter(file => {
+        return !incompatiblePaths.has(pathKey(file.path)) || this.incompatibleChoices.get(pathKey(file.path)) === "skip";
+      }),
+      pendingFiles: this.incompatiblePrompted && phase === "confirmation" ? [...this.skippedIncompatibleRemote.values()]
+        .filter(file => !this.incompatibleChoices.has(pathKey(file.path)))
+        .map(file => ({ ...file, source: "remote" as const, canIgnore: true })) : [],
       diagnostics: this.diagnostic });
   }
 
@@ -573,10 +736,13 @@ export class SyncEngine {
     return filter;
   }
 
-  private async localSnapshot(path: string, read: () => Promise<ArrayBuffer>, stat: { size: number; mtime: number }): Promise<SyncSnapshot> {
+  private async localSnapshot(path: string, read: () => Promise<ArrayBuffer>): Promise<SyncSnapshot> {
     const current = await this.work.waitFor(() => this.vault.adapter.stat(path));
-    if (current?.type === "file" && this.excludeSize(path, current.size, "local")) throw new TaskSkippedError("本地文件大小不在同步范围内");
-    const before = { size: stat.size, mtime: stat.mtime };
+    if (!current || current.type !== "file") throw new Error(`Local file disappeared while scanning: ${path}`);
+    if (this.excludeSize(path, current.size, "local")) throw new TaskSkippedError("本地文件大小不在同步范围内");
+    // Compare against the filesystem, not Obsidian's cached TFile.stat: on mobile the cache can be a few
+    // milliseconds off, which would otherwise fail every scan with "Local file changed while scanning".
+    const before = { size: current.size, mtime: current.mtime };
     const source = await this.work.waitFor(() => openDesktopSource(this.vault.adapter, path))
       ?? memorySource(new Uint8Array(await this.work.waitFor(read)));
     try {
@@ -593,38 +759,118 @@ export class SyncEngine {
     } finally { await source.close(); }
   }
 
-  private async scanLocal(): Promise<Map<string, PathSnapshot>> {
+  /** Resolve cached paths using directory entries, never stat()'s case-insensitive aliases. */
+  private async coalesceLocalCache(entries: LocalDiskEntry[], filter: PathFilterOptions): Promise<LocalDiskEntry[]> {
+    if (!this.vault.adapter || typeof (this.vault.adapter as unknown as { list?: unknown }).list !== "function") return entries;
+    const directories = new Map<string, Map<string, LocalDiskEntry[]>>();
+    const resolved = new Map<string, LocalDiskEntry | undefined>();
+    const result = new Map<string, LocalDiskEntry>();
+    const list = async (directory: string): Promise<Map<string, LocalDiskEntry[]>> => {
+      const previous = directories.get(directory);
+      if (previous) return previous;
+      // A listing failure must stop planning; treating an unreadable directory as
+      // empty could otherwise turn cached aliases into remote deletion tasks.
+      const children = await this.work.waitFor(() => this.vault.adapter.list(directory));
+      const indexed = new Map<string, LocalDiskEntry[]>();
+      for (const [paths, kind] of [[children.files, "file"], [children.folders, "directory"]] as const) {
+        for (const path of paths) {
+          await this.work.step();
+          const key = pathKey(path);
+          const matches = indexed.get(key) ?? [];
+          if (!matches.some(entry => entry.path === path)) matches.push({ path, kind });
+          indexed.set(key, matches);
+        }
+      }
+      directories.set(directory, indexed);
+      return indexed;
+    };
+    const resolve = async (path: string): Promise<LocalDiskEntry | undefined> => {
+      if (resolved.has(path)) return resolved.get(path);
+      const parent = parentVaultPath(path);
+      const actualParent = parent ? await resolve(parent) : undefined;
+      if (parent && actualParent?.kind !== "directory") { resolved.set(path, undefined); return undefined; }
+      const directory = actualParent?.path ?? "";
+      const name = path.slice(path.lastIndexOf("/") + 1);
+      const matches = (await list(directory)).get(pathKey(`${directory ? `${directory}/` : ""}${name}`)) ?? [];
+      if (matches.length > 1) {
+        throw new Error(`Local vault contains a case-insensitive path collision: ${matches.map(entry => entry.path).join(", ")}`);
+      }
+      const actual = matches[0];
+      resolved.set(path, actual);
+      if (actual) this.localPathAliases.set(pathKey(path), actual.path);
+      return actual;
+    };
+    for (const entry of entries) {
+      await this.work.step();
+      const kind = entry.kind;
+      // Keep invalid/excluded paths for scanLocal's validation/protection, without
+      // reading excluded directories or interpreting a literal backslash as '/'.
+      let valid = !entry.path.includes("\\");
+      try { normalizeVaultPath(entry.path); } catch { valid = false; }
+      if (!valid || (shouldIgnorePath(entry.path, filter) && !(kind === "directory" && mayIncludeDescendant(entry.path, filter)))) {
+        result.set(entry.path, { path: entry.path, kind });
+        continue;
+      }
+      const actual = await resolve(entry.path);
+      if (actual) {
+        if (actual.path !== entry.path) this.staleLocalCache.add(pathKey(actual.path));
+        result.set(actual.path, actual);
+      }
+    }
+    return [...result.values()];
+  }
+
+  private async scanLocal(knownPaths?: Iterable<PathSnapshot>): Promise<Map<string, PathSnapshot>> {
     this.progress("local-scan", "正在检查本地文件…");
     const result = new Map<string, PathSnapshot>();
     const filter = this.pathFilter();
-    const entries = await cooperativeSort(this.vault.getAllLoadedFiles().filter((entry) => Boolean(entry.path)),
+    this.localPathAliases.clear();
+    const candidates = new Map<string, LocalDiskEntry>();
+    for (const entry of this.vault.getAllLoadedFiles()) {
+      if (entry.path) candidates.set(entry.path, { path: entry.path, kind: entry instanceof TFolder ? "directory" : "file" });
+    }
+    const canList = Boolean(this.vault.adapter && typeof (this.vault.adapter as unknown as { list?: unknown }).list === "function");
+    // Baselines and persisted intents are additional lookup hints, not evidence
+    // that a file exists. Only adapters that can verify those hints on disk may
+    // use them; lightweight test/legacy adapters expose cache entries only.
+    if (canList) {
+      const addHint = (path: string, snapshot?: SyncSnapshot) => {
+        if (path && snapshot) candidates.set(path, { path, kind: snapshot.kind });
+      };
+      if (knownPaths) for (const entry of knownPaths) addHint(entry.path, entry.snapshot);
+      else for await (const batch of this.database.baseBatches()) for (const [path, snapshot] of batch) addHint(path, snapshot);
+      for (const task of this.pendingPlanTasks()) {
+        const payload = task.payload as LocalRenamePayload;
+        addHint(task.path, payload.local);
+        if (payload.conflictPath) addHint(payload.conflictPath, payload.local);
+      }
+    }
+    const cachedEntries = await cooperativeSort([...candidates.values()],
       (left, right) => left.path.localeCompare(right.path), this.work);
-    for (const entry of entries) {
+    const entries = await this.coalesceLocalCache(cachedEntries, filter);
+    for (const { path, kind } of entries) {
       await this.work.step();
-      this.progress("local-scan", `正在检查本地文件：${formatDisplayPath(entry.path)}`);
+      this.progress("local-scan", `正在检查本地文件：${formatDisplayPath(path)}`);
       try {
-        if (entry.path.includes("\\")) {
+        if (path.includes("\\")) {
           throw new WindowsPathError("invalid-character", "\\", "文件名包含 Windows 不支持的字符", ["\\"]);
         }
-        normalizeVaultPath(entry.path);
+        normalizeVaultPath(path);
       } catch (error) {
         if (error instanceof WindowsPathError) {
-          this.recordFileFailure(entry.path, error, "本地路径不支持同步");
+          this.recordFileFailure(path, error, "本地路径不支持同步");
           continue;
         }
         throw error;
       }
-      if (shouldIgnorePath(entry.path, filter)) { this.protectedPaths.add(entry.path, explainIgnoredPath(entry.path, filter) ?? "路径过滤规则", "local"); continue; }
-      if (this.protectedPaths.has(entry.path)) continue;
-      if (entry instanceof TFolder) {
-        if (result.has(pathKey(entry.path))) throw new Error(`Local vault contains a case-insensitive path collision: ${entry.path}`);
-        result.set(pathKey(entry.path), { path: entry.path, snapshot: { size: 0, mtime: 0, kind: "directory" } });
-      } else if (entry instanceof TFile) {
-        if (this.excludeSize(entry.path, entry.stat.size, "local")) continue;
-        if (result.has(pathKey(entry.path))) throw new Error(`Local vault contains a case-insensitive path collision: ${entry.path}`);
+      if (shouldIgnorePath(path, filter) && !(kind === "directory" && mayIncludeDescendant(path, filter))) { this.protectedPaths.add(path, explainIgnoredPath(path, filter) ?? "路径过滤规则", "local"); continue; }
+      if (this.protectedPaths.has(path)) continue;
+      if (kind === "directory") {
+        result.set(pathKey(path), { path, snapshot: { size: 0, mtime: 0, kind: "directory" } });
+      } else {
         try {
-          result.set(pathKey(entry.path), { path: entry.path,
-            snapshot: await this.localSnapshot(entry.path, () => this.vault.readBinary(entry), entry.stat) });
+          result.set(pathKey(path), { path,
+            snapshot: await this.localSnapshot(path, () => this.vault.adapter.readBinary(path)) });
         } catch (error) { if (!(error instanceof TaskSkippedError)) throw error; }
       }
     }
@@ -658,7 +904,7 @@ export class SyncEngine {
           if (error instanceof WindowsPathError) { this.recordFileFailure(path, error, "本地路径不支持同步"); continue; }
           throw error;
         }
-        if (shouldIgnorePath(path, filter)) { this.protectedPaths.add(path, explainIgnoredPath(path, filter) ?? "路径过滤规则", "local"); continue; }
+        if (shouldIgnorePath(path, filter) && !mayIncludeDescendant(path, filter)) { this.protectedPaths.add(path, explainIgnoredPath(path, filter) ?? "路径过滤规则", "local"); continue; }
         if (this.protectedPaths.has(path)) continue;
         result.set(pathKey(path), { path, snapshot: { size: 0, mtime: 0, kind: "directory" } });
         await walk(path);
@@ -677,7 +923,7 @@ export class SyncEngine {
         if (!stat || stat.type !== "file") continue;
         if (this.excludeSize(path, stat.size, "local")) continue;
         try {
-          result.set(pathKey(path), { path, snapshot: await this.localSnapshot(path, () => this.vault.adapter.readBinary(path), stat) });
+          result.set(pathKey(path), { path, snapshot: await this.localSnapshot(path, () => this.vault.adapter.readBinary(path)) });
         } catch (error) { if (!(error instanceof TaskSkippedError)) throw error; }
       }
     };
@@ -723,13 +969,37 @@ export class SyncEngine {
         } catch (error) {
           if (error instanceof Error && error.message === "Remote path is outside the bound root") continue;
           if (error instanceof WindowsPathError) {
+            const remotePath = node.path.replace(/^\/+/, "").replace(/\/{2,}/g, "/");
+            let filterPath: string | undefined;
+            try { filterPath = remoteToFilterPath(this.settings().remoteRoot, node.path); } catch { /* outside the bound root */ }
+            const ignored = filterPath ? explainFilterIgnoredPath(filterPath, this.pathFilter()) : undefined;
+            if (ignored) {
+              this.protectedPaths.add(filterPath ?? remotePath, ignored, "remote", node.isDir ? undefined : node.size);
+              this.protectedNids.add(node.nid);
+              continue;
+            }
+            // Protect names that exceed the Android segment limit while the
+            // user decides whether to skip this run or save an exclusion.
+            // Other validation errors retain their existing retry semantics.
+            if (error.issue === "segment-too-long" && (error.message.includes("Android") || error.message.includes("字节"))) {
+              const subject = node.isDir ? "目录名" : "文件名";
+              const reason = error.message.includes("Android") || error.message.includes("字节")
+                ? `${subject}超过当前 Android 文件系统的 255 字节限制，无法下载到本地；云端文件仍保留`
+                : `${subject}超过当前设备限制，无法下载到本地；云端文件仍保留`;
+              const relativePath = filterPath ?? remotePath;
+              this.skippedIncompatibleRemote.set(node.nid, { path: relativePath, nid: node.nid, reason, size: node.size });
+              this.protectedPaths.add(relativePath, reason, "remote", node.size);
+              this.protectedPaths.markCanIgnore(relativePath);
+              this.protectedNids.add(node.nid);
+              continue;
+            }
             this.recordFileFailure(node.path, error, "远端路径不支持同步", node.nid);
             continue;
           }
           throw error;
         }
         if (!path) continue;
-        if (shouldIgnorePath(path, this.pathFilter())) {
+        if (shouldIgnorePath(path, this.pathFilter()) && !(node.isDir && mayIncludeDescendant(path, this.pathFilter()))) {
           this.protectedPaths.add(path, explainIgnoredPath(path, this.pathFilter()) ?? "路径过滤规则", "remote"); this.protectedNids.add(node.nid); continue;
         }
         if (!node.isDir && this.excludeSize(path, node.size, "remote")) { this.protectedNids.add(node.nid); continue; }
@@ -773,15 +1043,23 @@ export class SyncEngine {
         await this.work.step();
         if (base.has(pathKey(path))) throw new Error(`Sync baseline contains a case-insensitive path collision: ${path}`);
         base.set(pathKey(path), { path, snapshot });
-        if (shouldIgnorePath(path, this.pathFilter())) {
+        if (shouldIgnorePath(path, this.pathFilter()) && !(snapshot.kind === "directory" && mayIncludeDescendant(path, this.pathFilter()))) {
           this.protectedPaths.add(path, explainIgnoredPath(path, this.pathFilter()) ?? "路径过滤规则", snapshot.nid ? "remote" : "local");
         } else if (snapshot.nid && this.protectedNids.has(snapshot.nid)) {
           const failure = this.fileFailures.find(item => item.nid === snapshot.nid);
-          this.protectedPaths.add(path, failure?.error.message ?? "云端文件名不合法，已保留原文件", "remote");
+          const skipped = this.skippedIncompatibleRemote.get(snapshot.nid);
+          if (skipped && pathKey(path) !== pathKey(skipped.path)) {
+            // A renamed node has one visible skip record at its current remote
+            // path. Its old baseline/local path still needs deletion protection.
+            this.protectedPaths.protect(path);
+          } else {
+            this.protectedPaths.add(path, skipped?.reason ?? failure?.error.message ?? "云端文件名不合法，已保留原文件", "remote", skipped?.size);
+            if (skipped) this.protectedPaths.markCanIgnore(path);
+          }
         } else if (snapshot.kind === "file") this.excludeSize(path, snapshot.size, snapshot.nid ? "remote" : "local");
       }
     }
-    const local = await this.scanLocal();
+    const local = await this.scanLocal(base.values());
     // Protect both identities when an excluded file was renamed remotely.
     const protectedBaseNids = new Set([...base.values()].filter(entry => this.protectedPaths.has(entry.path))
       .map(entry => entry.snapshot.nid).filter(Boolean));
@@ -803,6 +1081,22 @@ export class SyncEngine {
       } catch { invalid = true; }
       const staleRemote = node && ["download", "recycle"].includes(task.kind) &&
         node.path.replace(/\/+$/, "") !== `${this.settings().remoteRoot}${task.path}`.replace(/\/+$/, "");
+      const renamePayload = task.payload as LocalRenamePayload;
+      if (task.kind === "local-rename" && !renamePayload.conflict) {
+        const target = remote.get(pathKey(renamePayload.destination ?? ""));
+        const identity = task.nid ?? renamePayload.remote?.nid ?? renamePayload.base?.nid;
+        if (!target || (identity && target.snapshot.nid !== identity) || target.path !== renamePayload.destination) {
+          // A persisted local rename is only valid while its cloud destination
+          // still belongs to that object. Replan obsolete cache-era intents.
+          this.discardAfterPreflight.add(task.id);
+        } else {
+          const actual = local.get(pathKey(task.path));
+          if (actual && actual.path !== task.path) {
+            this.database.updateTaskPlan(task.id, task.nid, renamePayload, actual.path);
+            this.database.retryTask(task.id);
+          }
+        }
+      }
       if (!node && task.nid && ["download", "recycle"].includes(task.kind)) {
         this.protectedPaths.add(task.path, "旧任务对应的云端文件已不存在，已保留原文件", "both");
       }
@@ -811,7 +1105,39 @@ export class SyncEngine {
         if (invalid && !node) this.protectedPaths.add(task.path, "旧文件名任务已失效，请重新检测", "both");
       }
     }
+    // Some Android rename notifications are lost while Obsidian refreshes its
+    // cache. A changed spelling of the same baseline path is enough to recover a
+    // case-only rename without guessing identity from file content.
+    const renamedTrees: string[] = [];
+    for (const entry of await cooperativeSort([...local.values()],
+      (left, right) => left.path.split("/").length - right.path.split("/").length, this.work)) {
+      const key = pathKey(entry.path);
+      const previous = base.get(key);
+      if (!previous || previous.path === entry.path || renamedTrees.some(root => key.startsWith(`${root}/`))) continue;
+      const covered = this.pendingPlanTasks().some(task => ["rename", "move", "local-rename"].includes(task.kind) &&
+        (pathKey(task.path) === key || key.startsWith(`${pathKey(task.path)}/`)));
+      if (!covered) this.recordRename(previous.path, entry.path);
+      if (entry.snapshot.kind === "directory") renamedTrees.push(key);
+    }
     await this.reconcileLocalRenames();
+    await this.retireCoveredRenames();
+    for (const task of this.pendingPlanTasks()) {
+      const payload = task.payload as LocalRenamePayload;
+      if (task.kind === "local-rename" && payload.conflict && !local.has(pathKey(task.path)) &&
+        (!payload.conflictPath || !local.has(pathKey(payload.conflictPath)))) this.discardAfterPreflight.add(task.id);
+    }
+    // The rename can reach disk just before shutdown, before its conflict record
+    // is saved. Recover from the persisted destination before replanning drops
+    // the original download intent as an ordinary cloud-only download.
+    for (const task of this.pendingPlanTasks()) {
+      await this.work.step();
+      const payload = task.payload as LocalRenamePayload;
+      if (task.kind !== "download" || !payload.conflict || !payload.conflictPath || local.has(pathKey(task.path))) continue;
+      const copy = local.get(pathKey(payload.conflictPath));
+      if (copy && payload.local && snapshotsEqual(copy.snapshot, payload.local)) {
+        this.database.recordConflict(task.path, payload.conflictPath, payload.conflictMetadata);
+      }
+    }
     for (const task of this.pendingPlanTasks()) {
       if (this.taskProtected(task)) this.discardAfterPreflight.add(task.id);
     }
@@ -836,8 +1162,18 @@ export class SyncEngine {
     const deferredBaseKeys = await this.projectStructuralTasks(local, remote, base);
     for (const key of await this.planRemoteRenames(local, remote, base)) deferredBaseKeys.add(key);
     for (const task of this.pendingPlanTasks()) {
-      if ((task.kind === "upload" || task.kind === "mkdir") && !local.has(pathKey(task.path)) &&
-        !(task.payload as { derivedFrom?: string }).derivedFrom) this.discardAfterPreflight.add(task.id);
+      if ((task.kind === "upload" || task.kind === "mkdir") && !local.has(pathKey(task.path))) this.discardAfterPreflight.add(task.id);
+    }
+    // Directory metadata does not describe edits to its descendants. A deletion
+    // conflicts with changes anywhere in the surviving tree.
+    const directoryDeletionConflicts = new Set<string>();
+    const renamedDeletionConflicts = new Set([...local].filter(([key, entry]) =>
+      base.has(key) && base.get(key)!.path !== entry.path && !remote.has(key)).map(([key]) => key));
+    for (const [key, entry] of base) {
+      await this.work.step();
+      if (entry.snapshot.kind !== "directory" || local.has(key) === remote.has(key)) continue;
+      const survivor = local.has(key) ? local : remote;
+      if (!await this.localTreeMatchesBase(entry.path, survivor, base)) directoryDeletionConflicts.add(key);
     }
     const paths = new Set([...local.keys(), ...remote.keys(), ...base.keys()]);
     const ordered = await cooperativeSort([...paths], (left, right) => {
@@ -846,6 +1182,7 @@ export class SyncEngine {
     }, this.work);
     const recycledDirectories: string[] = [];
     const protectedDirectories: string[] = [];
+    const restoredRemoteDirectories: string[] = [];
     const conflictUploads: Array<{ task: SyncTask; destination: string }> = [];
     let offset = 0;
     while (offset < ordered.length) {
@@ -868,7 +1205,14 @@ export class SyncEngine {
             this.database.putBase(path, baseEntry.snapshot);
             baseEntry.path = path;
           }
-          const decision = planThreeWay(baseEntry?.snapshot, localEntry?.snapshot, remoteEntry?.snapshot);
+          const restoringTree = restoredRemoteDirectories.some(prefix => key.startsWith(prefix));
+          const decision = directoryDeletionConflicts.has(key) || renamedDeletionConflicts.has(key)
+            ? { action: "conflict" as const, reason: "Directory deletion conflicts with changes in its tree" }
+            : planThreeWay(restoringTree ? undefined : baseEntry?.snapshot, localEntry?.snapshot, remoteEntry?.snapshot);
+          if ((decision.action === "download" || decision.action === "conflict") &&
+            remoteEntry?.snapshot.kind === "directory" && localEntry?.snapshot.kind !== "directory") {
+            restoredRemoteDirectories.push(`${key}/`);
+          }
           const nextKind = decision.action === "upload" ? localEntry?.snapshot.kind === "directory" ? "mkdir" : "upload"
             : decision.action === "delete-remote" ? "recycle"
             : ["download", "delete-local", "conflict"].includes(decision.action) ? "download" : undefined;
@@ -919,10 +1263,13 @@ export class SyncEngine {
     const existing = this.planTaskIndex.get(key);
     this.discardAfterPreflight.delete(existing?.id ?? "");
     if (existing) {
-      const previous = existing.payload as { conflictPath?: string };
-      const payload = { ...task.payload as object, ...(previous.conflictPath ? { conflictPath: previous.conflictPath } : {}) };
-      this.database.updateTaskPlan(existing.id, task.nid, payload);
-      const refreshed = { ...existing, nid: task.nid, payload };
+      const previous = existing.payload as LocalRenamePayload;
+      const payload = { ...task.payload as object, ...(previous.conflictPath ? { conflictPath: previous.conflictPath, conflictMetadata: previous.conflictMetadata } : {}) };
+      this.database.updateTaskPlan(existing.id, task.nid, payload, task.path);
+      const repairedPath = existing.path !== task.path;
+      if (repairedPath) this.database.retryTask(existing.id);
+      const refreshed = { ...existing, path: task.path, nid: task.nid, payload,
+        ...(repairedPath && ["failed", "retry"].includes(existing.state) ? { state: "retry" as const, nextRunAt: 0 } : {}) };
       this.planTaskIndex.set(key, refreshed);
       return refreshed;
     }
@@ -935,15 +1282,19 @@ export class SyncEngine {
   private allocateConflictPath(task: SyncTask, local: Map<string, PathSnapshot>, remote: Map<string, PathSnapshot>): string {
     const payload = task.payload as LocalRenamePayload;
     if (payload.conflictPath) return payload.conflictPath;
+    const at = new Date();
+    const deviceName = this.settings().deviceName;
+    const kind = payload.local?.kind ?? "file";
     for (let sequence = 0; sequence < 10_000; sequence++) {
-      const path = buildConflictPath(task.path, this.settings().deviceName, new Date(), sequence);
-      if (local.has(pathKey(path)) || remote.has(pathKey(path)) || this.conflictPaths.has(pathKey(path))) continue;
-      this.conflictPaths.add(pathKey(path));
-      payload.conflictPath = path;
+      const name = buildConflictName(task.path, deviceName, at, sequence, kind);
+      if (local.has(pathKey(name.path)) || remote.has(pathKey(name.path)) || this.conflictPaths.has(pathKey(name.path))) continue;
+      this.conflictPaths.add(pathKey(name.path));
+      payload.conflictPath = name.path;
+      payload.conflictMetadata = { sourcePath: task.path, kind, deviceName, namedAt: at.getTime(), nameShortened: name.nameShortened };
       this.database.updateTaskPayload(task.id, payload);
-      return path;
+      return name.path;
     }
-    throw new Error(`Unable to allocate conflict path for ${task.path}`);
+    throw new Error(`无法为冲突副本分配名称，已保留原内容：${task.path}`);
   }
 
   private async planConflictUploads(task: SyncTask, local: Map<string, PathSnapshot>, destination: string): Promise<void> {
@@ -968,7 +1319,12 @@ export class SyncEngine {
       await this.work.step();
       if (task.kind === "rename" || task.kind === "move") {
         const payload = task.payload as RemoteRenamePayload;
-        await this.relocateSnapshotTree(remote, payload.intermediatePath ?? task.path, payload.destination);
+        // The intermediate endpoint is persisted before File.move. It is only the source
+        // after the index confirms that the move actually succeeded.
+        const intermediate = payload.intermediatePath ? remote.get(pathKey(payload.intermediatePath)) : undefined;
+        const source = intermediate && (!task.nid || intermediate.snapshot.nid === task.nid)
+          ? payload.intermediatePath! : task.path;
+        await this.relocateSnapshotTree(remote, source, payload.destination);
         for (const key of await this.relocateSnapshotTree(base, task.path, payload.destination)) deferred.add(key);
       } else if (task.kind === "local-rename") {
         const payload = task.payload as LocalRenamePayload;
@@ -1154,16 +1510,42 @@ export class SyncEngine {
       conflict?: boolean; remoteDeleted?: boolean };
   }
 
+  private canonicalLocalPath(path: string): string {
+    return this.localPathAliases.get(pathKey(path)) ?? path;
+  }
+
+  /** Find the cached Obsidian object that represents a real path, including a
+   * case-only alias left behind by a mobile filesystem refresh. Exact paths
+   * win so a stale destination entry cannot be selected over the real entry.
+   */
+  private cachedLocalFile(path: string): TAbstractFile | null {
+    const exact = this.vault.getAbstractFileByPath(path);
+    if (exact) return exact;
+    const getAllLoadedFiles = (this.vault as Vault & { getAllLoadedFiles?: () => TAbstractFile[] }).getAllLoadedFiles;
+    return getAllLoadedFiles?.call(this.vault).find(file => pathKey(file.path) === pathKey(path)) ?? null;
+  }
+
   private async renameLocal(task: SyncTask): Promise<void> {
     const payload = task.payload as LocalRenamePayload;
-    const source = normalizeVaultPath(task.path);
-    const destination = normalizeVaultPath(payload.destination);
-    const sourceFile = this.vault.getAbstractFileByPath(source);
-    const destinationFile = this.vault.getAbstractFileByPath(destination);
-    const sourceExists = Boolean(sourceFile) || await this.vault.adapter.exists(source, false);
-    const destinationExists = Boolean(destinationFile) || await this.vault.adapter.exists(destination, false);
+    const requestedSource = normalizeVaultPath(task.path);
+    const requestedDestination = normalizeVaultPath(payload.destination);
+    const source = this.canonicalLocalPath(requestedSource);
+    // Keep the requested spelling for a case-only destination; it is the spelling
+    // the user is trying to establish. Resolve other stale task paths to the one
+    // real disk entry so a cached old TFile can never be renamed or deleted.
+    const destination = pathKey(requestedSource) === pathKey(requestedDestination)
+      ? requestedDestination : this.canonicalLocalPath(requestedDestination);
+    const sourceFile = this.cachedLocalFile(source);
+    const adapter = this.vault.adapter as typeof this.vault.adapter & { stat?: (path: string) => Promise<unknown> };
+    const sourceExists = Boolean(sourceFile) || Boolean(await adapter.stat?.(source) ?? await adapter.exists(source, false));
+    const destinationExists = Boolean(await adapter.stat?.(destination) ?? await adapter.exists(destination, false));
+    if (!payload.conflict && source === destination && sourceExists) {
+      this.database.moveBase(requestedSource, destination);
+      if (payload.remote) this.database.putBase(destination, payload.remote);
+      return;
+    }
     if (payload.conflict && payload.basePath) {
-      if (destinationExists) throw new Error(`Local rename destination already exists: ${destination}`);
+      if (destinationExists && pathKey(source) !== pathKey(destination)) throw new Error(`Local rename destination already exists: ${destination}`);
       await this.preserveConflict(source, payload.local, task, destination);
       this.database.deleteBaseTree(payload.basePath);
       this.database.deleteBaseTree(source);
@@ -1187,33 +1569,227 @@ export class SyncEngine {
       
       return;
     }
+    this.suppressLocalRenameTree(source, destination);
     if (caseOnlyRename) await this.renameLocalCaseOnly(source, destination, sourceFile);
     else if (sourceFile) await this.vault.rename(sourceFile, destination);
     else await this.vault.adapter.rename(source, destination);
-    this.database.moveBase(source, destination);
+    this.localPathAliases.clear();
+    this.database.moveBase(requestedSource, destination);
     if (payload.remote) this.database.putBase(destination, payload.remote);
     
   }
 
-  private async renameLocalCaseOnly(source: string, destination: string, sourceFile: TAbstractFile | null): Promise<void> {
-    const slash = source.lastIndexOf("/");
-    const parent = slash < 0 ? "" : source.slice(0, slash + 1);
-    const temporary = `${parent}.yunpan-sync-${crypto.randomUUID()}.rename`;
+  private async renameLocalCaseOnly(
+    source: string,
+    destination: string,
+    sourceFile: TAbstractFile | null,
+  ): Promise<void> {
+    const temporary = temporarySiblingPath(source, "rename");
+    this.suppressLocalRenameTree(source, temporary);
+    this.suppressLocalRenameTree(temporary, destination);
+    this.suppressLocalRenameTree(temporary, source);
     this.database.suppress(temporary, "rename", undefined, Date.now() + 30_000);
-    if (sourceFile) {
-      await this.vault.rename(sourceFile, temporary);
-      try { await this.vault.rename(sourceFile, destination); }
-      catch (error) {
-        await this.vault.rename(sourceFile, source).catch(() => undefined);
-        throw error;
+    let preserved: string | undefined;
+
+    // Use a short, distinct filesystem name first. This is required on
+    // case-insensitive Android storage, where renaming directly from `foo` to
+    // `FOO` may be treated as a no-op. When a cached object is available,
+    // Vault.rename performs the move and updates Obsidian's cache together.
+    try {
+      if (sourceFile) {
+        await this.vault.rename(sourceFile, temporary);
+
+        // Android can leave both the old and new case spellings in the loaded
+        // file cache even though the adapter has only one real entry. A direct
+        // trash(alias) is insufficient because the alias has no real file
+        // behind it. Instead, temporarily materialize each alias, move it
+        // through Vault.rename so its cached path is updated, then trash the
+        // now-real cleanup path. This makes cache cleanup work with adapters
+        // that reject deleting a nonexistent path.
+        const getAllLoadedFiles = (this.vault as Vault & { getAllLoadedFiles?: () => TAbstractFile[] }).getAllLoadedFiles;
+        const aliases = (getAllLoadedFiles?.call(this.vault) ?? [])
+          .filter(file => file !== sourceFile && this.isCaseRenameRoot(file.path, source, destination))
+          .sort((left, right) => left.path.localeCompare(right.path));
+
+        // Once the real entry has been moved to the short temporary path, every
+        // case-only alias is a cache object with no corresponding disk entry.
+        // Remove those objects from Obsidian's in-memory tree/index directly.
+        // Calling Vault.delete/trash here is unsafe: those APIs delete a real
+        // vault path and can emit another filesystem refresh on Android.
+        const unresolvedAliases = aliases.filter(alias => !this.removeStaleCachedObject(alias));
+        if (unresolvedAliases.length > 0) {
+          // Older Obsidian builds may not expose the internal index shape. Keep
+          // the previous materialize-and-delete fallback for those builds.
+          preserved = temporarySiblingPath(source, "rename");
+          await this.copyLocalTree(temporary, preserved);
+          for (const alias of unresolvedAliases) {
+            const aliasPath = alias.path;
+            const cleanup = temporarySiblingPath(aliasPath, "rename");
+            await this.vault.adapter.rename(temporary, aliasPath);
+            await this.vault.rename(alias, cleanup);
+            try {
+              await this.vault.trash(alias, false);
+            } catch {
+              await this.vault.delete(alias, true);
+            }
+            await this.copyLocalTree(preserved, temporary);
+          }
+          await this.removeLocalTree(preserved);
+        }
+        await this.vault.rename(sourceFile, destination);
+        await this.purgeCaseAliasCache(destination);
+      } else {
+        await this.vault.adapter.rename(source, temporary);
+        await this.vault.adapter.rename(temporary, destination);
+      }
+    } catch (error) {
+      // Best-effort rollback keeps a failed retry from losing the local file.
+      if (preserved) {
+        try {
+          if (!await this.vault.adapter.stat(temporary)) await this.copyLocalTree(preserved, temporary);
+        } catch { /* the original error is more useful to the retry */ }
+      }
+      if (sourceFile && sourceFile.path === temporary) {
+        await this.vault.rename(sourceFile, source).catch(async () => {
+          await this.vault.adapter.rename(temporary, source).catch(() => undefined);
+        });
+      } else {
+        await this.vault.adapter.rename(temporary, source).catch(() => undefined);
+      }
+      if (preserved) await this.removeLocalTree(preserved).catch(() => undefined);
+      throw error;
+    }
+    await this.verifyCaseOnlyRename(source, destination);
+  }
+
+  /**
+   * Keep one real copy while a stale cached alias is materialized and removed.
+   * Android's case-insensitive storage has only one directory entry, so moving
+   * the real file to an alias spelling temporarily consumes the only copy.
+   */
+  private async copyLocalTree(source: string, destination: string): Promise<void> {
+    const sourceStat = await this.vault.adapter.stat(source);
+    if (!sourceStat) throw new Error(`无法复制本地路径: ${source}`);
+    if (sourceStat.type === "folder") {
+      await this.vault.adapter.mkdir(destination);
+      const listed = await this.vault.adapter.list(source);
+      for (const folder of listed.folders) {
+        const name = folder.slice(source.length).replace(/^\//, "");
+        await this.copyLocalTree(`${source}/${name}`, `${destination}/${name}`);
+      }
+      for (const file of listed.files) {
+        const name = file.slice(source.length).replace(/^\//, "");
+        await this.copyLocalTree(`${source}/${name}`, `${destination}/${name}`);
       }
       return;
     }
-    await this.vault.adapter.rename(source, temporary);
-    try { await this.vault.adapter.rename(temporary, destination); }
-    catch (error) {
-      await this.vault.adapter.rename(temporary, source).catch(() => undefined);
-      throw error;
+    const data = await this.vault.adapter.readBinary(source);
+    await this.vault.adapter.writeBinary(destination, data, { mtime: sourceStat.mtime });
+  }
+
+  private async removeLocalTree(path: string): Promise<void> {
+    const stat = await this.vault.adapter.stat(path);
+    if (!stat) return;
+    if (stat.type === "folder") await this.vault.adapter.rmdir(path, true);
+    else await this.vault.adapter.remove(path);
+  }
+
+  /**
+   * Remove one cache-only TFile/TFolder without touching the adapter. The
+   * public Vault API has no cache deletion method, but Obsidian's loaded file
+   * objects are linked from their parent's children array and (in current
+   * desktop/mobile builds) from Vault.fileMap. We only remove the exact object
+   * identity, so a real object at the destination cannot be removed by mistake.
+   */
+  private removeStaleCachedObject(file: TAbstractFile): boolean {
+    let removed = false;
+    const parent = file.parent as (TFolder & { children?: TAbstractFile[] }) | null;
+    if (parent && Array.isArray(parent.children)) {
+      for (let index = parent.children.length - 1; index >= 0; index--) {
+        if (parent.children[index] === file) {
+          parent.children.splice(index, 1);
+          removed = true;
+        }
+      }
+    }
+
+    const vaultInternals = this.vault as Vault & {
+      fileMap?: Map<unknown, unknown> | Record<string, unknown>;
+    };
+    const fileMap = vaultInternals.fileMap;
+    if (fileMap instanceof Map) {
+      for (const [key, value] of fileMap) {
+        if (value === file) {
+          fileMap.delete(key);
+          removed = true;
+        }
+      }
+    } else if (fileMap && typeof fileMap === "object") {
+      for (const key of Object.keys(fileMap)) {
+        if (fileMap[key] === file) {
+          delete fileMap[key];
+          removed = true;
+        }
+      }
+    }
+    return removed;
+  }
+
+  /**
+   * Remove stale case aliases below a renamed file or folder after the real
+   * directory entry has been committed. This handles aliases in descendants
+   * that Android/Obsidian may keep after a folder rename.
+   */
+  private async purgeCaseAliasCache(destination: string): Promise<void> {
+    const adapter = this.vault.adapter as typeof this.vault.adapter & {
+      list?: (path: string) => Promise<{ files: string[]; folders: string[] }>;
+    };
+    const getAllLoadedFiles = (this.vault as Vault & { getAllLoadedFiles?: () => TAbstractFile[] }).getAllLoadedFiles;
+    if (typeof adapter.list !== "function" || !getAllLoadedFiles) return;
+
+    const actualPaths = new Map<string, string>();
+    const visit = async (path: string): Promise<void> => {
+      const stat = await adapter.stat(path);
+      if (!stat) return;
+      actualPaths.set(pathKey(path), path);
+      if (stat.type !== "folder") return;
+      const children = await adapter.list(path);
+      for (const child of [...children.folders, ...children.files]) await visit(child);
+    };
+    await visit(destination);
+
+    const prefix = `${pathKey(destination)}/`;
+    for (const file of [...getAllLoadedFiles.call(this.vault)]) {
+      const key = pathKey(file.path);
+      if (key !== pathKey(destination) && !key.startsWith(prefix)) continue;
+      const actual = actualPaths.get(key);
+      if (actual && actual !== file.path) this.removeStaleCachedObject(file);
+    }
+  }
+
+  private isCaseRenameRoot(path: string, source: string, destination: string): boolean {
+    const fileKey = pathKey(path);
+    return fileKey === pathKey(source) || fileKey === pathKey(destination);
+  }
+
+  /** Confirm a case-only rename against exact directory entries, not stat aliases.
+   * On case-insensitive filesystems stat(source) can still succeed after source
+   * has disappeared because it resolves to destination. The directory listing
+   * is the only check that distinguishes the two spellings.
+   */
+  private async verifyCaseOnlyRename(source: string, destination: string): Promise<void> {
+    const adapter = this.vault.adapter as typeof this.vault.adapter & {
+      list?: (path: string) => Promise<{ files: string[]; folders: string[] }>;
+    };
+    if (typeof adapter.list !== "function") {
+      throw new Error(`大小写改名后无法确认本地文件状态：${destination}`);
+    }
+    const parent = parentVaultPath(destination);
+    const listed = await this.work.waitFor(() => adapter.list!(parent));
+    const entries = [...listed.files, ...listed.folders].map(path => path.replaceAll("\\", "/"));
+    const matching = entries.filter(path => pathKey(path) === pathKey(destination));
+    if (matching.length !== 1 || matching[0] !== destination || entries.includes(source)) {
+      throw new Error(`大小写改名后无法确认本地文件状态：${source} → ${destination}`);
     }
   }
 
@@ -1256,12 +1832,41 @@ export class SyncEngine {
     else this.database.deleteBase(task.path);
   }
 
+  /** Whether a rename/move task addresses a remote directory (OpenAPI needs a trailing "/" for those). */
+  private isRemoteDirectoryTask(task: SyncTask): boolean {
+    const indexed = task.nid ? this.database.getRemoteNode(task.nid) : undefined;
+    if (indexed) return indexed.isDir;
+    const payload = task.payload as { base?: SyncSnapshot; remote?: SyncSnapshot };
+    return (payload.remote?.kind ?? payload.base?.kind) === "directory";
+  }
+
+  /** OpenAPI node address: directories must end with "/", files must not. */
+  private remoteNodePath(vaultPath: string, directory: boolean): string {
+    const joined = joinRemotePath(this.settings().remoteRoot, vaultPath).replace(/\/+$/, "");
+    return directory ? `${joined}/` : joined;
+  }
+
+  private remoteNodeName(vaultPath: string, directory: boolean): string {
+    const name = vaultPath.split("/").at(-1)!;
+    return directory ? `${name}/` : name;
+  }
+
   private async renameRemote(task: SyncTask): Promise<void> {
     const payload = task.payload as { destination: string };
     const source = joinRemotePath(this.settings().remoteRoot, task.path);
     const destination = joinRemotePath(this.settings().remoteRoot, payload.destination);
+    const directory = this.isRemoteDirectoryTask(task);
+    // Shared Android storage may report a successful case-only user rename while
+    // keeping the old directory spelling. Commit it through a distinct temp name.
+    if (task.path !== payload.destination && pathKey(task.path) === pathKey(payload.destination)) {
+      const actual = this.canonicalLocalPath(payload.destination);
+      if (actual !== payload.destination && await this.vault.adapter.stat(actual)) {
+        await this.renameLocalCaseOnly(actual, payload.destination, this.cachedLocalFile(actual));
+        this.localPathAliases.clear();
+      }
+    }
     if (await this.recoverRenameRace(task, () => this.api.call("File.rename", {
-      src_name: source, new_name: payload.destination.split("/").at(-1) }))) return;
+      src_name: this.remoteNodePath(task.path, directory), new_name: this.remoteNodeName(payload.destination, directory) }))) return;
     this.database.moveRemoteNodes(source, destination);
     this.database.moveBase(task.path, payload.destination);
   }
@@ -1280,14 +1885,16 @@ export class SyncEngine {
     this.database.updateTaskPayload(task.id, payload);
     await this.checkpoint();
     const indexed = task.nid ? this.database.getRemoteNode(task.nid) : undefined;
+    const directory = this.isRemoteDirectoryTask(task);
     if (indexed?.path !== intermediateRemote) {
-      if (await this.recoverRenameRace(task, () => this.api.call("File.move", { src_name: source, new_name: destinationDirectory }))) return;
+      if (await this.recoverRenameRace(task, () => this.api.call("File.move", {
+        src_name: this.remoteNodePath(task.path, directory), new_name: destinationDirectory }))) return;
       this.database.moveRemoteNodes(source, intermediateRemote);
       await this.checkpoint();
     }
     if (intermediate !== payload.destination) {
       if (await this.recoverRenameRace(task, () => this.api.call("File.rename", {
-        src_name: intermediateRemote, new_name: payload.destination.split("/").at(-1) }))) return;
+        src_name: this.remoteNodePath(intermediate, directory), new_name: this.remoteNodeName(payload.destination, directory) }))) return;
       this.database.moveRemoteNodes(intermediateRemote, destination);
     }
     this.database.moveBase(task.path, payload.destination);
@@ -1342,9 +1949,8 @@ export class SyncEngine {
 
   private async upload(task: SyncTask): Promise<void> {
     const file = this.vault.getFileByPath(task.path);
-    const adapterStat = await this.vault.adapter.stat(task.path);
-    const stat = adapterStat ?? file?.stat;
-    if (!stat || (!file && adapterStat?.type !== "file")) throw new Error(`Local file disappeared: ${task.path}`);
+    const stat = await this.vault.adapter.stat(task.path);
+    if (!stat || stat.type !== "file") throw new Error(`Local file disappeared: ${task.path}`);
     if (this.excludeSize(task.path, stat.size, "local")) throw new TaskSkippedError("上传文件大小不在同步范围内");
     const before = { size: stat.size, mtime: stat.mtime };
     this.transfers.queue(task.id, "upload", task.path, stat.size);
@@ -1370,10 +1976,9 @@ export class SyncEngine {
           this.progress("hash", `正在校验上传文件：${formatDisplayPath(task.path)}（${completed}/${stat.size} 字节）`);
         },
         onProgress: (completed, total) => this.updateTransfer(task.id, completed, total) });
-      const currentFile = this.vault.getFileByPath(task.path);
-      const currentAdapterStat = currentFile ? undefined : await this.vault.adapter.stat(task.path);
-      const current = currentFile?.stat ?? currentAdapterStat;
-      if (!current || (!currentFile && currentAdapterStat?.type !== "file") ||
+      // Same source as `before` (the filesystem); Obsidian's cached stat can differ by a few ms on mobile.
+      const current = await this.vault.adapter.stat(task.path);
+      if (!current || current.type !== "file" ||
         current.size !== before.size || current.mtime !== before.mtime) {
         throw new Error(`Local file changed during upload: ${task.path}`);
       }
@@ -1392,10 +1997,10 @@ export class SyncEngine {
   private async download(task: SyncTask): Promise<void> {
     const payload = this.payload(task);
     const existing = this.vault.getAbstractFileByPath(task.path);
-    const existsInAdapter = existing ? true : await this.vault.adapter.exists(task.path, false);
+    const existsInAdapter = Boolean(await this.vault.adapter.stat(task.path));
     if (payload.remoteDeleted) {
       if (existsInAdapter && payload.conflict) await this.preserveConflict(task.path, payload.local, task);
-      else if (existing) await this.vault.trash(existing, false);
+      else if (existsInAdapter && existing) await this.vault.trash(existing, false);
       else if (existsInAdapter) await this.vault.adapter.trashLocal(task.path);
       this.database.deleteBase(task.path);
       return;
@@ -1440,7 +2045,7 @@ export class SyncEngine {
     let sink: Awaited<ReturnType<typeof openDesktopSink>>;
     try {
       await this.ensureFolder(task.path);
-      temporary = `${task.path}.yunpan-sync-${crypto.randomUUID()}.part`;
+      temporary = temporarySiblingPath(task.path, "part");
       sink = await openDesktopSink(this.vault.adapter, temporary);
       const input = { path: joinRemotePath(this.settings().remoteRoot, task.path), nid: task.nid,
         resume: cache,
@@ -1545,48 +2150,95 @@ export class SyncEngine {
     else await this.vault.createFolder(path);
   }
 
+  private suppressLocalRenameTree(source: string, destination: string): void {
+    this.localRenameScopes = this.localRenameScopes.filter(scope => scope.expires > Date.now());
+    this.localRenameScopes.push({ source, destination, expires: Date.now() + 30_000 });
+  }
+
+  /** Check the entire physical tree, including filtered children, before moving its root. */
+  private async preflightConflictTree(source: string, destination: string, kind: "file" | "directory"): Promise<void> {
+    const pending = [{ path: source, directory: kind === "directory" }];
+    while (pending.length) {
+      this.throwIfCancelled();
+      await this.work.step();
+      const entry = pending.pop()!;
+      const target = `${destination}${entry.path.slice(source.length)}`;
+      validateTaskPath(target);
+      // Let the adapter surface full-path limits for this device as well as segment validation.
+      let occupied: boolean;
+      try { occupied = Boolean(await this.vault.adapter.stat(target)); }
+      catch (error) {
+        throw new Error(`冲突副本目标路径不可用，已保留原内容：${target}（${error instanceof Error ? error.message : String(error)}）`);
+      }
+      if (occupied) throw new Error(`冲突副本目标已被占用，已保留原内容：${target}`);
+      if (!entry.directory) continue;
+      const children = await this.vault.adapter.list(entry.path);
+      for (const [paths, directory] of [[children.folders, true], [children.files, false]] as const) {
+        for (const path of paths) {
+          if (!path.startsWith(`${entry.path}/`)) throw new Error(`无法检查冲突文件夹中的路径：${path}`);
+          pending.push({ path, directory });
+        }
+      }
+    }
+  }
+
   private async preserveConflict(path: string, snapshot?: SyncSnapshot, renameTask?: SyncTask, originalPath = path): Promise<void> {
-    const file = this.vault.getAbstractFileByPath(path);
-    const exists = Boolean(file) || await this.vault.adapter.exists(path, false);
+    const actualPath = this.canonicalLocalPath(path);
+    const file = this.vault.getAbstractFileByPath(actualPath);
+    const exists = Boolean(await this.vault.adapter.stat(actualPath));
     const payload = renameTask?.payload as LocalRenamePayload | undefined;
     if (payload?.conflictPath) payload.conflictPath = normalizeVaultPath(payload.conflictPath);
+    let metadata = payload?.conflictMetadata;
     const finish = (destination: string) => {
-      this.database.recordConflict(originalPath, destination);
+      this.database.recordConflict(originalPath, destination, metadata);
       if (snapshot && !(renameTask?.payload as { conflictPlanned?: boolean } | undefined)?.conflictPlanned) this.database.enqueue({ id: crypto.randomUUID(),
         kind: snapshot.kind === "directory" ? "mkdir" : "upload", path: destination,
         payload: { local: { ...snapshot, nid: undefined } } });
     };
     if (!exists) {
       if (!payload?.conflictPath || !await this.vault.adapter.exists(payload.conflictPath, false)) {
-        if (renameTask) throw new Error(`本地冲突源文件不存在: ${path}`);
+        if (renameTask) throw new Error(`本地冲突源文件不存在: ${actualPath}`);
         return;
       }
       finish(payload.conflictPath);
       return;
     }
+    const at = new Date();
+    const deviceName = this.settings().deviceName;
+    const kind = snapshot?.kind ?? ((file instanceof TFolder || (await this.vault.adapter.stat(actualPath))?.type === "folder") ? "directory" : "file");
     for (let sequence = 0; sequence < 10_000; sequence++) {
-      const destination = payload?.conflictPath ?? buildConflictPath(path, this.settings().deviceName, new Date(), sequence);
+      const name = payload?.conflictPath ? undefined : buildConflictName(path, deviceName, at, sequence, kind);
+      const destination = payload?.conflictPath ?? name!.path;
       if (!await this.vault.adapter.exists(destination, false)) {
+        if (name) metadata = { sourcePath: actualPath, kind, deviceName, namedAt: at.getTime(), nameShortened: name.nameShortened };
         if (renameTask && payload && !payload.conflictPath) {
           payload.conflictPath = destination;
+          payload.conflictMetadata = metadata;
           this.database.updateTaskPayload(renameTask.id, payload);
           await this.checkpoint();
         }
-        this.database.suppress(path, "rename", undefined, Date.now() + 30_000);
+        await this.preflightConflictTree(actualPath, destination, kind);
+        this.throwIfCancelled();
+        if (await this.vault.adapter.exists(destination, false)) {
+          throw new Error(`冲突副本目标已被占用，已保留原内容：${destination}`);
+        }
+        this.database.suppress(actualPath, "rename", undefined, Date.now() + 30_000);
         this.database.suppress(destination, "rename", undefined, Date.now() + 30_000);
+        this.suppressLocalRenameTree(actualPath, destination);
         if (file) await this.vault.rename(file, destination);
-        else await this.vault.adapter.rename(path, destination);
+        else await this.vault.adapter.rename(actualPath, destination);
+        this.localPathAliases.clear();
         finish(destination);
         return;
       }
-      if (payload?.conflictPath) throw new Error(`Local conflict destination already exists: ${destination}`);
+      if (payload?.conflictPath) throw new Error(`冲突副本目标已被占用，已保留原内容：${destination}`);
     }
-    throw new Error(`Unable to allocate conflict path for ${path}`);
+    throw new Error(`无法为冲突副本分配名称，已保留原内容：${actualPath}`);
   }
 
   private async atomicWrite(path: string, bytes: Uint8Array, mtime?: number, check?: () => Promise<void>): Promise<void> {
     await this.ensureFolder(path);
-    const temporary = `${path}.yunpan-sync-${crypto.randomUUID()}.part`;
+    const temporary = temporarySiblingPath(path, "part");
     const normalizedMtime = mtime === undefined ? undefined : mtime < 1_000_000_000_000 ? mtime * 1000 : mtime;
     try {
       await this.vault.adapter.writeBinary(temporary, bytesBuffer(bytes), { mtime: normalizedMtime });

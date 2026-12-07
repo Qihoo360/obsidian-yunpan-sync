@@ -1,3 +1,5 @@
+import { deviceNameValidationError, MAX_DEVICE_NAME_LENGTH } from "./domain/device-name.js";
+
 export type SyncMode = "manual" | "automatic" | "scheduled";
 export type Environment = "production";
 export const FILE_SIZE_MB = 1024 * 1024;
@@ -61,6 +63,7 @@ export interface PluginSettings {
   paused: boolean;
   deviceId: string;
   deviceName: string;
+  deviceNameSource?: "system" | "user";
   ownerQid: string;
   syncObsidianConfig: boolean;
   excludedExtensions: string;
@@ -81,7 +84,7 @@ export const DEFAULT_SETTINGS: PluginSettings = {
   intervalMinutes: 30,
   paused: false,
   deviceId: "",
-  deviceName: "Obsidian",
+  deviceName: "",
   ownerQid: "0",
   syncObsidianConfig: false,
   excludedExtensions: "",
@@ -152,9 +155,12 @@ export function normalizeSettings(input: Partial<PluginSettings> | null | undefi
   const { mobileNetworkPolicy: _legacyMobileNetworkPolicy, ...persistedSettings } = (input ?? {}) as Partial<PluginSettings> & {
     mobileNetworkPolicy?: unknown;
   };
+  const deviceName = typeof input?.deviceName === "string" && input.deviceName.trim()
+    ? input.deviceName.trim() : DEFAULT_SETTINGS.deviceName;
   return {
     ...DEFAULT_SETTINGS,
     ...persistedSettings,
+    deviceName,
     environment,
     mode,
     intervalMinutes,
@@ -176,6 +182,15 @@ export function ensureDeviceId(settings: PluginSettings, createId: () => string 
   if (settings.deviceId.trim()) return false;
   settings.deviceId = createId();
   return true;
+}
+
+export function createDefaultDeviceName(deviceId: string, mobile: boolean, systemName?: string): string {
+  const fallback = mobile ? "移动设备" : "桌面设备";
+  const base = systemName?.trim().normalize("NFC") || fallback;
+  const suffix = deviceId.replace(/[^a-zA-Z0-9]/g, "").slice(-6) || "设备";
+  const shortBase = [...base].slice(0, MAX_DEVICE_NAME_LENGTH - suffix.length - 1).join("");
+  const candidate = `${shortBase}-${suffix}`;
+  return deviceNameValidationError(candidate) ? `${fallback}-${suffix}` : candidate;
 }
 
 export function normalizeScheduledInterval(value: unknown): number {

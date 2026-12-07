@@ -1597,3 +1597,7 @@ body .yunpan-sync-settings-page button.yunpan-sync-membership-refresh.clickable-
 .yunpan-sync-pagination[hidden] {
   display: none;
 }
+
+.yunpan-sync-device-name-error {
+  color: var(--text-error);
+}

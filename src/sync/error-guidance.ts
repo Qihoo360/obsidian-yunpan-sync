@@ -2,7 +2,7 @@ import { OpenApiError } from "../net/openapi-client.js";
 import { WindowsPathError } from "../domain/paths.js";
 import { syncRestrictionError } from "./quota.js";
 
-export type SyncErrorCategory = "network" | "space" | "membership" | "cloud-capacity" | "quota-unknown" | "permission" | "occupied" | "authentication" | "destination" | "windows-path" | "unknown";
+export type SyncErrorCategory = "network" | "space" | "membership" | "cloud-capacity" | "quota-unknown" | "permission" | "occupied" | "authentication" | "destination" | "windows-path" | "cloud-path" | "unknown";
 
 export interface SyncErrorGuidance {
   category: SyncErrorCategory;
@@ -85,15 +85,17 @@ function classifyError(error: unknown): SyncErrorGuidance {
     }
     if (error.issue === "emoji") {
       const emoji = error.characters.join(" ");
-      return { category: "windows-path", title: "文件名不兼容 Windows",
-        detail: emoji ? `文件名不能包含 emoji：${emoji}` : "文件名不能包含 emoji 表情符号，请重命名后再同步。" };
+      return { category: "cloud-path", title: "文件名不兼容 360AI 云盘",
+        detail: emoji ? `360AI 云盘暂不支持包含 emoji 的文件名：${emoji}` : "360AI 云盘暂不支持包含 emoji 的文件名，请重命名后再同步。" };
     }
     if (error.issue === "reserved-name") return { category: "windows-path", title: "文件名不兼容 Windows",
       detail: `Windows 不支持保留设备名：${error.segment}` };
     if (error.issue === "trailing-space-or-dot") return { category: "windows-path", title: "文件名不兼容 Windows",
       detail: "文件名不能以空格或句点结尾。" };
-    if (error.issue === "segment-too-long") return { category: "windows-path", title: "文件名不兼容 Windows",
-      detail: error.message.includes("字节") ? "文件名超过文件系统支持的 255 字节，请缩短名称后重试。" : "Windows 路径段超过 255 个字符。" };
+    if (error.issue === "segment-too-long") return { category: "windows-path", title: "文件名过长",
+      detail: error.message.includes("Android") || error.message.includes("字节")
+        ? "当前 Android 文件系统的单个文件名超过 255 字节，请缩短名称后重试。"
+        : "当前设备的单个文件名超过 255 个字符，请缩短名称后重试。" };
   }
   if (/enametoolong|file ?name too long|路径过长|文件名过长/.test(value)) return {
     category: "windows-path", title: "文件名或路径过长", detail: "请缩短云端文件或父目录名称，再点击重试重新检测。",
@@ -135,6 +137,11 @@ function classifyError(error: unknown): SyncErrorGuidance {
     category: "unknown",
     title: "文件校验失败",
     detail: "文件传输后校验失败，请重新同步该文件。",
+  };
+  if (detail.includes("Obsidian 文件缓存与磁盘状态不一致")) return {
+    category: "unknown",
+    title: "本地文件列表已变化",
+    detail: "插件会在下次同步时自动重新读取磁盘上的文件，无需删除文件或清理任务。",
   };
   if (/case-insensitive path collision/.test(value)) return {
     category: "unknown",

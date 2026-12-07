@@ -127,6 +127,7 @@ describe("responsive first synchronization", () => {
     const files = Array.from({ length: 10_000 }, (_, i) => new makeFile(`file${i}.md`, { size: 0, mtime: 1, ctime: 1 }));
     const readBinary = vi.fn(async () => new ArrayBuffer(0));
     const vault = { getAllLoadedFiles: () => files, readBinary, adapter: {
+      readBinary, list: async () => ({ files: files.map(file => file.path), folders: [] }),
       stat: async () => ({ type: "file", size: 0, mtime: 1, ctime: 1 }),
     } };
     let ticks = 0;

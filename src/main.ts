@@ -1,3 +1,5 @@
+import { systemDeviceName } from "./domain/system-device-name.js";
+import { deviceNameValidationError, MAX_DEVICE_NAME_LENGTH } from "./domain/device-name.js";
 import { requiresProductionReset } from "./production-migration.js";
 import {
   App,
@@ -26,16 +28,16 @@ import {
 } from "./account/profile.js";
 import { OpenApiClient, OpenApiError, type HttpRequest } from "./net/openapi-client.js";
 import { createDeviceContext } from "./net/device-context.js";
-import { DEFAULT_SETTINGS, ensureDeviceId, normalizeSettings, pollIntervalMs,
+import { DEFAULT_SETTINGS, createDefaultDeviceName, ensureDeviceId, normalizeSettings, pollIntervalMs,
   normalizeScheduledInterval, MIN_SCHEDULED_INTERVAL_MINUTES, MAX_SCHEDULED_INTERVAL_MINUTES,
   validFileSizeRange,
   type FilterRule, type PluginSettings } from "./settings.js";
 import { DatabasePersistence } from "./storage/persistence.js";
-import { SyncEngine, type EngineStatus } from "./sync/engine.js";
+import { SyncEngine, type EngineStatus, type IncompatibleFileChoice } from "./sync/engine.js";
 import { DownloadMachine } from "./transfer/download.js";
 import { StoreClient } from "./transfer/store-client.js";
 import { UploadMachine } from "./transfer/upload.js";
-import { normalizeRemoteRoot, normalizeVaultPath, shouldIgnorePath, parseExcludedExtensions } from "./domain/paths.js";
+import { normalizeFilterPath, normalizeRemoteRoot, normalizeVaultPath, shouldIgnorePath, parseExcludedExtensions } from "./domain/paths.js";
 import { OPENAPI_SIGNING_SECRET } from "./config/openapi.js";
 import { initialStatus, restoredStatus } from "./status.js";
 import { completionNotice, isSuccessfulSyncMessage } from "./sync/outcome.js";
@@ -47,6 +49,7 @@ import { RemoteDirectoryModal } from "./ui/remote-directory-modal.js";
 import { YUNPAN_STATUS_VIEW, YunpanStatusView } from "./ui/status-view.js";
 import { classifySyncError } from "./sync/error-guidance.js";
 import { openFeedbackLink, openProductLink, openMembershipPayment } from "./ui/product-links.js";
+import type { SkippedFile } from "./sync/file-policy.js";
 import { SyncPreflightError } from "./sync/quota.js";
 
 
@@ -103,6 +106,13 @@ export default class YunpanSyncPlugin extends Plugin {
   private lastUiRender = 0;
   private readonly dismissedInitialConfirmations = new WeakSet<SyncEngine>();
   private taskPreview?: SyncTaskPreviewModal;
+  private pendingFileChoices?: {
+    files: readonly SkippedFile[];
+    choices: Map<string, IncompatibleFileChoice>;
+    saving: Set<string>;
+    finish: (choices?: ReadonlyMap<string, IncompatibleFileChoice>) => void;
+  };
+  private ignoredPathSave: Promise<void> = Promise.resolve();
   private pauseTransition: Promise<void> = Promise.resolve();
   private pauseGeneration = 0;
   private stoppingRequested = false;
@@ -130,6 +140,13 @@ export default class YunpanSyncPlugin extends Plugin {
     const persisted = await this.loadData() as Partial<PluginSettings> | null | undefined;
     this.settings = normalizeSettings(persisted, this.isMobileDevice);
     const createdDeviceId = ensureDeviceId(this.settings);
+    const persistedDeviceName = typeof persisted?.deviceName === "string" && persisted.deviceName.trim();
+    const createdDeviceName = !persistedDeviceName || (persistedDeviceName === "Obsidian" && !persisted?.deviceNameSource);
+    if (createdDeviceName) {
+      const systemName = await systemDeviceName(this.isMobileDevice);
+      this.settings.deviceName = createDefaultDeviceName(this.settings.deviceId, this.isMobileDevice, systemName);
+      this.settings.deviceNameSource = "system";
+    }
     this.secrets = new SecretStore(this.app.secretStorage);
     // Obsidian removes plugin settings on uninstall but retains Secret Storage.
     // Clear orphaned authorization only on a fresh install, not on every unload.
@@ -155,7 +172,7 @@ export default class YunpanSyncPlugin extends Plugin {
       await this.persistence.save();
       await this.saveData(this.settings);
       new Notice("服务已更新为生产环境，请重新登录并确认同步目录");
-    } else if (createdDeviceId || JSON.stringify(persisted) !== JSON.stringify(this.settings)) await this.saveData(this.settings);
+    } else if (createdDeviceId || createdDeviceName || JSON.stringify(persisted) !== JSON.stringify(this.settings)) await this.saveData(this.settings);
     this.persistence.database.recoverInterruptedTasks();
     
     await this.persistence.save();
@@ -203,11 +220,11 @@ export default class YunpanSyncPlugin extends Plugin {
     await this.persistence?.close();
   }
 
-  async saveSettings(): Promise<void> {
+  async saveSettings({ refresh = true }: { refresh?: boolean } = {}): Promise<void> {
     if (this.settings.mode === "manual") this.recoveryRequest = undefined;
     await this.saveData(this.settings);
     this.configureSchedule();
-    this.settingTab?.refresh();
+    if (refresh) this.settingTab?.refresh();
   }
 
   get currentStatus(): EngineStatus { return this.status; }
@@ -601,7 +618,10 @@ export default class YunpanSyncPlugin extends Plugin {
             if (!current()) return undefined;
             if (!selected || (tasks.length > 0 && selected.size === 0)) this.dismissedInitialConfirmations.add(engine);
             return selected;
-          } : undefined);
+          } : undefined, (files, signal) => {
+            if (!current()) return Promise.resolve(undefined);
+            return this.confirmIncompatibleFiles(files, signal);
+          });
       if (!current()) return;
       await this.persistence?.save();
       if (refreshInterruptedStatus) this.scheduleUi(true);
@@ -761,6 +781,85 @@ export default class YunpanSyncPlugin extends Plugin {
       this.removingFailure = false;
       this.settingTab?.refresh();
       this.scheduleUi(true);
+    }
+  }
+
+  private confirmIncompatibleFiles(files: readonly SkippedFile[], signal: AbortSignal): Promise<ReadonlyMap<string, IncompatibleFileChoice> | undefined> {
+    if (signal.aborted) return Promise.resolve(undefined);
+    return new Promise(resolve => {
+      const abort = () => request.finish();
+      const request = { files, choices: new Map<string, IncompatibleFileChoice>(), saving: new Set<string>(),
+        finish: (choices?: ReadonlyMap<string, IncompatibleFileChoice>) => {
+          signal.removeEventListener("abort", abort);
+          if (this.pendingFileChoices === request) this.pendingFileChoices = undefined;
+          resolve(choices);
+        } };
+      this.pendingFileChoices = request;
+      signal.addEventListener("abort", abort, { once: true });
+      this.showSyncProgress();
+      this.scheduleUi(true);
+    });
+  }
+
+  skipIncompatiblePath(path: string): void { this.chooseIncompatiblePath(path, "skip"); }
+
+  cancelIncompatibleFiles(): void {
+    this.engine?.cancel("已取消本轮同步");
+    this.pendingFileChoices?.finish();
+  }
+
+  private chooseIncompatiblePath(path: string, choice: IncompatibleFileChoice): void {
+    const request = this.pendingFileChoices;
+    const file = request?.files.find(file => file.path === path);
+    if (!request || !file || request.choices.has(path) || request.saving.has(path)) return;
+    request.choices.set(path, choice);
+    const pendingFiles = request.files.filter(file => !request.choices.has(file.path));
+    this.updateStatus({ ...this.status, pendingFiles,
+      message: pendingFiles.length ? `还有 ${pendingFiles.length} 项云端文件需要选择处理方式` : "正在继续同步…",
+      skippedFiles: choice === "skip" ? [...(this.status.skippedFiles ?? []), file] : this.status.skippedFiles });
+    if (!pendingFiles.length) request.finish(new Map(request.choices));
+  }
+
+  private saveIgnoredPath(path: string): Promise<void> {
+    const save = this.ignoredPathSave.catch(() => undefined).then(async () => {
+      const normalized = normalizeFilterPath(path);
+      const pattern = `/${normalized}`;
+      if (!normalized || pattern.length > 512) throw new Error("路径过长，无法添加精确排除规则");
+      const rules = this.settings.filterRules.filter(rule => !(rule.id.startsWith("ignored-file:") &&
+        rule.pattern.toLocaleLowerCase("en-US") === pattern.toLocaleLowerCase("en-US")));
+      rules.push({ id: `ignored-file:${crypto.randomUUID()}`, enabled: true, action: "exclude" as const,
+        pattern, caseSensitive: false });
+      await this.saveData({ ...this.settings, filterRules: rules });
+      this.settings.filterRules = rules;
+    });
+    this.ignoredPathSave = save;
+    return save;
+  }
+
+  async retrySkippedPath(path: string): Promise<void> {
+    if (this.isSyncing) { new Notice("同步进行中，请等待本轮同步结束"); return; }
+    new Notice(`正在重新检测：${path}`);
+    await this.syncNow();
+  }
+
+  async ignoreSkippedPath(path: string): Promise<void> {
+    const request = this.pendingFileChoices;
+    const pending = request?.files.some(file => file.path === path) && !request.choices.has(path) ? request : undefined;
+    if (this.isSyncing && !pending) { new Notice("同步进行中，请等待本轮同步结束"); return; }
+    if (pending?.saving.has(path)) return;
+    pending?.saving.add(path);
+    try {
+      // These remote names can exceed the local filesystem limit.
+      await this.saveIgnoredPath(path);
+      new Notice(`已永久忽略 ${path}，云端文件仍保留`);
+      if (pending) {
+        pending.saving.delete(path);
+        if (this.pendingFileChoices === pending) this.chooseIncompatiblePath(path, "ignore");
+      } else await this.syncNow();
+    } catch (error) {
+      new Notice(`忽略文件失败：${messageOf(error)}`);
+    } finally {
+      pending?.saving.delete(path);
     }
   }
 
@@ -1150,7 +1249,7 @@ export default class YunpanSyncPlugin extends Plugin {
 
   private updateStatus(status: EngineStatus): void {
     this.status = status;
-    const silentBackgroundProgress = this.backgroundSync && status.phase !== "error" && status.phase !== "paused" && status.phase !== "stopping";
+    const silentBackgroundProgress = this.backgroundSync && status.phase !== "error" && status.phase !== "paused" && status.phase !== "stopping" && status.phase !== "confirmation";
     if (silentBackgroundProgress) {
       this.displayedSyncWarnings = new Set(status.warnings ?? []);
       return;
@@ -1159,7 +1258,7 @@ export default class YunpanSyncPlugin extends Plugin {
       if (!this.displayedSyncWarnings.has(warning)) new Notice(warning);
     }
     this.displayedSyncWarnings = new Set(status.warnings ?? []);
-    this.scheduleUi(["idle", "error", "paused", "stopping"].includes(status.phase));
+    this.scheduleUi(["idle", "error", "paused", "stopping", "confirmation"].includes(status.phase));
   }
 
   
@@ -1299,6 +1398,26 @@ class YunpanSyncSettingTab extends PluginSettingTab {
       .addButton((button) => button.setButtonText("选择").onClick(() => void this.owner.chooseRemoteRoot()));
     else this.addLoginControl(remote);
 
+    const deviceNameSetting = new Setting(syncGroup).setName("设备名称");
+    deviceNameSetting.descEl.setAttr("role", "status");
+    deviceNameSetting.addText((text) => {
+      const showValidation = (value: string): boolean => {
+        const error = deviceNameValidationError(value);
+        deviceNameSetting.setDesc(error ?? `用于区分多台设备产生的冲突副本，最多 ${MAX_DEVICE_NAME_LENGTH} 个字符`);
+        deviceNameSetting.descEl.toggleClass("yunpan-sync-device-name-error", Boolean(error));
+        text.inputEl.setAttr("aria-invalid", String(Boolean(error)));
+        return !error;
+      };
+      text.setValue(this.owner.settings.deviceName);
+      showValidation(this.owner.settings.deviceName);
+      text.onChange(async (value) => {
+        if (!showValidation(value)) return;
+        this.owner.settings.deviceName = value.trim().normalize("NFC");
+        this.owner.settings.deviceNameSource = "user";
+        // Keep the active input mounted so typing and IME composition retain focus.
+        await this.owner.saveSettings({ refresh: false });
+      });
+    });
     new Setting(syncGroup).setName("同步模式")
       .setDesc(this.owner.isMobileDevice ? "移动端自动同步仅在前台运行，切到后台会暂停" : "自动同步会实时为您同步文件")
       .addDropdown((dropdown) => {

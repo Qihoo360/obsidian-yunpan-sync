@@ -1,6 +1,6 @@
 import initSqlJs from "sql.js";
-import { describe, expect, it, vi } from "vitest";
-import { TAbstractFile, TFile, TFolder } from "obsidian";
+import { afterAll, describe, expect, it, vi } from "vitest";
+import { Platform, TAbstractFile, TFile, TFolder } from "obsidian";
 import { SyncEngine } from "../src/sync/engine.js";
 import { SyncDatabase } from "../src/storage/database.js";
 import { DEFAULT_SETTINGS, FILE_SIZE_MB, normalizeSettings, WORKSPACE_FILTER_RULES, type PluginSettings } from "../src/settings.js";
@@ -10,6 +10,16 @@ import { DownloadMachine } from "../src/transfer/download.js";
 import { OpenApiError } from "../src/net/openapi-client.js";
 import { interruptSyncForDisconnect, resumeSyncAfterReconnect } from "../src/sync/connectivity.js";
 
+// This in-memory adapter models Android/ext4 path segments, whose limit is 255 UTF-8 bytes.
+Platform.isAndroidApp = true;
+Platform.isMobileApp = true;
+Platform.isDesktopApp = false;
+afterAll(() => {
+  Platform.isAndroidApp = false;
+  Platform.isMobileApp = false;
+  Platform.isDesktopApp = true;
+});
+
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 const TestFile = TFile as unknown as new (path: string, stat: { ctime: number; mtime: number; size: number }) => TFile;
@@ -17,11 +27,28 @@ const TestFolder = TFolder as unknown as new (path: string) => TFolder;
 
 type LocalEntry = { kind: "file"; data: Uint8Array; ctime: number; mtime: number } | { kind: "directory" };
 
+/** Like ext4/f2fs on Android: a single path segment is limited to 255 UTF-8 bytes. */
+function assertNameLength(path: string): void {
+  if (path.split("/").some(segment => new TextEncoder().encode(segment).length > 255)) throw new Error("FILE_NOTCREATED");
+}
+function pathKeyForTest(path: string): string { return path.normalize("NFC").toLocaleLowerCase("en-US"); }
+
 class MemoryVault {
   readonly entries = new Map<string, LocalEntry>();
   private clock = 1_700_000_000_000;
   failAtomicReplacement = false;
+  loadedFilesOverride?: TAbstractFile[];
+  caseInsensitive = false;
+  useCachedLookups = false;
+
+  private diskPath(path: string): string {
+    return this.caseInsensitive
+      ? [...this.entries.keys()].find(candidate => candidate.normalize("NFC").toLowerCase() === path.normalize("NFC").toLowerCase()) ?? path
+      : path;
+  }
   afterRename?: (source: string, destination: string) => void;
+  onRename?: (source: string, destination: string) => void;
+  childRenameEventsFirst = false;
 
   readonly adapter: {
     exists(path: string, sensitive?: boolean): Promise<boolean>;
@@ -38,26 +65,28 @@ class MemoryVault {
 
   constructor() {
     this.adapter = {
-      exists: async (path) => this.entries.has(path),
+      exists: async (path) => this.entries.has(this.diskPath(path)),
       stat: async (path) => {
-      const entry = this.entries.get(path);
+      const entry = this.entries.get(this.diskPath(path));
       if (!entry) return null;
       return entry.kind === "directory"
         ? { type: "folder", size: 0, ctime: 0, mtime: 0 }
         : { type: "file", size: entry.data.byteLength, ctime: entry.ctime, mtime: entry.mtime };
       },
-      readBinary: async (path) => this.entries.get(path)?.kind === "file"
-        ? (this.entries.get(path) as Extract<LocalEntry, { kind: "file" }>).data.slice().buffer
+      readBinary: async (path) => this.entries.get(this.diskPath(path))?.kind === "file"
+        ? (this.entries.get(this.diskPath(path)) as Extract<LocalEntry, { kind: "file" }>).data.slice().buffer
         : Promise.reject(new Error(`missing file ${path}`)),
       writeBinary: async (path, data, options) => {
+        assertNameLength(path);
         const now = ++this.clock;
-        this.entries.set(path, { kind: "file", data: new Uint8Array(data), ctime: now, mtime: options?.mtime ?? now });
+        this.entries.set(this.diskPath(path), { kind: "file", data: new Uint8Array(data), ctime: now, mtime: options?.mtime ?? now });
       },
       rename: async (source, destination) => {
         if (this.failAtomicReplacement && source.includes(".yunpan-sync-") && source.endsWith(".part")) {
           this.failAtomicReplacement = false;
           throw new Error("atomic replacement failed");
         }
+        assertNameLength(destination);
         this.renamePath(source, destination);
       },
       remove: async (path) => { this.removePath(path); },
@@ -68,7 +97,8 @@ class MemoryVault {
       trashLocal: async (path) => { this.removePath(path); },
       mkdir: async (path) => { this.entries.set(path, { kind: "directory" }); },
       list: async (path) => {
-        const prefix = `${path}/`;
+        path = this.diskPath(path);
+        const prefix = path ? `${path}/` : "";
         const files: string[] = [];
         const folders: string[] = [];
         for (const [candidate, entry] of this.entries) {
@@ -85,22 +115,35 @@ class MemoryVault {
     this.entries.set(path, { kind: "file", data: encoder.encode(text), ctime: now, mtime: now });
   }
   mkdir(path: string): void { this.entries.set(path, { kind: "directory" }); }
-  delete(path: string): void { this.removePath(path); }
+  delete(pathOrFile: string | TAbstractFile): void {
+    const path = typeof pathOrFile === "string" ? pathOrFile : pathOrFile.path;
+    this.removePath(path);
+    if (typeof pathOrFile !== "string" && this.loadedFilesOverride) {
+      const root = pathOrFile.path;
+      this.loadedFilesOverride = this.loadedFilesOverride.filter(entry =>
+        entry !== pathOrFile && entry.path !== root && !entry.path.startsWith(`${root}/`));
+    }
+  }
   text(path: string): string | undefined {
     const entry = this.entries.get(path);
     return entry?.kind === "file" ? decoder.decode(entry.data) : undefined;
   }
   paths(): string[] { return [...this.entries.keys()].sort(); }
   getAllLoadedFiles(): TAbstractFile[] {
+    if (this.loadedFilesOverride) return this.loadedFilesOverride;
     return [...this.entries].map(([path, entry]) => entry.kind === "directory"
       ? new TestFolder(path)
       : new TestFile(path, { ctime: entry.ctime, mtime: entry.mtime, size: entry.data.byteLength }));
   }
   getFileByPath(path: string): TFile | null {
+    if (this.useCachedLookups && this.loadedFilesOverride) {
+      return this.loadedFilesOverride.find(entry => entry.path === path && entry instanceof TFile) as TFile ?? null;
+    }
     const entry = this.entries.get(path);
     return entry?.kind === "file" ? new TestFile(path, { ctime: entry.ctime, mtime: entry.mtime, size: entry.data.byteLength }) : null;
   }
   getAbstractFileByPath(path: string): TAbstractFile | null {
+    if (this.useCachedLookups && this.loadedFilesOverride) return this.loadedFilesOverride.find(entry => entry.path === path) ?? null;
     const entry = this.entries.get(path);
     if (!entry) return null;
     return entry.kind === "file" ? this.getFileByPath(path) : new TestFolder(path);
@@ -108,20 +151,38 @@ class MemoryVault {
   async readBinary(file: TFile): Promise<ArrayBuffer> { return this.adapter.readBinary(file.path); }
   async createFolder(path: string): Promise<void> { this.mkdir(path); }
   async rename(file: TAbstractFile, destination: string): Promise<void> {
+    if (this.useCachedLookups && this.loadedFilesOverride?.some(entry => entry.path === destination && entry !== file)) {
+      throw new Error(`Obsidian cache destination already exists: ${destination}`);
+    }
     const source = file.path;
     this.renamePath(source, destination);
     file.path = destination;
   }
-  async trash(file: TAbstractFile): Promise<void> { this.removePath(file.path); }
+  async trash(file: TAbstractFile, _system = false): Promise<void> {
+    if (!this.entries.has(this.diskPath(file.path))) throw new Error(`missing trash source ${file.path}`);
+    this.removePath(file.path);
+    if (this.loadedFilesOverride) {
+      const root = file.path;
+      this.loadedFilesOverride = this.loadedFilesOverride.filter(entry =>
+        entry !== file && entry.path !== root && !entry.path.startsWith(`${root}/`));
+    }
+  }
 
   private renamePath(source: string, destination: string): void {
+    source = this.diskPath(source);
+    if (this.caseInsensitive && source !== destination && this.diskPath(destination) === source) return;
+    const parent = destination.slice(0, destination.lastIndexOf("/"));
+    if (destination.includes("/") && this.entries.get(parent)?.kind !== "directory") throw new Error(`ENOENT: rename ${source} -> ${destination}`);
     const matches = [...this.entries].filter(([path]) => path === source || path.startsWith(`${source}/`));
     if (matches.length === 0) throw new Error(`missing ${source}`);
     for (const [path] of matches) this.entries.delete(path);
     for (const [path, entry] of matches) this.entries.set(`${destination}${path.slice(source.length)}`, entry);
+    const events = this.childRenameEventsFirst ? [...matches].reverse() : matches;
+    for (const [path] of events) this.onRename?.(path, `${destination}${path.slice(source.length)}`);
     this.afterRename?.(source, destination);
   }
   private removePath(path: string): void {
+    path = this.diskPath(path);
     for (const candidate of [...this.entries.keys()]) {
       if (candidate === path || candidate.startsWith(`${path}/`)) this.entries.delete(candidate);
     }
@@ -191,6 +252,13 @@ class MemoryCloud {
       this.changes.push(moved);
     }
   }
+  /** Mirrors the real OpenAPI: a directory without its trailing slash (or a file with one) is "not found". */
+  requireNodePath(raw: string): string {
+    const path = raw.replace(/\/$/, "");
+    const entry = this.entries.get(path);
+    if (entry && entry.isDir !== raw.endsWith("/")) throw new OpenApiError("源文件不存在", 3008);
+    return path;
+  }
   text(path: string): string | undefined { const data = this.entries.get(path)?.data; return data ? decoder.decode(data) : undefined; }
   paths(): string[] { return [...this.entries.keys()].filter((path) => path !== "/Obsidian").map((path) => path.slice("/Obsidian/".length)).sort(); }
 
@@ -220,13 +288,16 @@ class MemoryCloud {
     if (method === "File.rename") {
       this.beforeRename?.();
       if (this.renameError) throw new Error(this.renameError);
-      const source = String(input.src_name);
+      // Real OpenAPI: directories must be addressed with a trailing slash on both src_name and new_name.
+      const source = this.requireNodePath(String(input.src_name));
+      const newName = String(input.new_name);
+      if (this.entries.get(source)?.isDir && !newName.endsWith("/")) throw new OpenApiError("dest node invalid", 3009);
       const slash = source.lastIndexOf("/");
-      this.rename(source, `${source.slice(0, slash + 1)}${String(input.new_name)}`);
+      this.rename(source, `${source.slice(0, slash + 1)}${newName.replace(/\/$/, "")}`);
       return {} as T;
     }
     if (method === "File.move") {
-      const source = String(input.src_name);
+      const source = this.requireNodePath(String(input.src_name));
       this.rename(source, `${String(input.new_name).replace(/\/$/, "")}/${source.slice(source.lastIndexOf("/") + 1)}`);
       return {} as T;
     }
@@ -276,10 +347,546 @@ async function harness(paused = false): Promise<{ vault: MemoryVault; cloud: Mem
 }
 
 async function synchronize(engine: SyncEngine): Promise<void> {
-  await engine.synchronize(false, async (tasks) => new Set(tasks.map((task) => task.id)));
+  await engine.synchronize(false, async (tasks) => new Set(tasks.map((task) => task.id)),
+    async files => new Map(files.map(file => [file.path, "skip" as const])));
 }
 
 describe("complete in-memory two-way synchronization", () => {
+  it.each(["a".repeat(255), "长".repeat(85)])("preserves the complete tree under a shortened directory conflict: %s", async original => {
+    const { vault, cloud, engine, db } = await harness();
+    vault.mkdir(original); vault.mkdir(`${original}/nested`); vault.putFile(`${original}/nested/child.md`, "local child");
+    await cloud.putFile(`/Obsidian/${original}`, "remote file");
+    await synchronize(engine);
+    const [conflict] = db.listUnresolvedConflicts();
+    expect(conflict).toMatchObject({ originalPath: original, sourcePath: original, kind: "directory", nameShortened: true });
+    expect(encoder.encode(conflict!.conflictPath).length).toBeLessThanOrEqual(255);
+    expect(conflict!.conflictPath).toContain("(冲突文件夹-");
+    expect(vault.text(`${conflict!.conflictPath}/nested/child.md`)).toBe("local child");
+    expect(vault.text(original)).toBe("remote file"); expect(cloud.paths()).toEqual(vault.paths());
+    await synchronize(engine);
+    expect(db.listUnresolvedConflicts()).toHaveLength(1); expect(cloud.paths()).toEqual(vault.paths());
+  });
+
+  it("does not overwrite a conflict destination that appears during preflight", async () => {
+    const { vault, cloud, engine, db } = await harness();
+    vault.putFile("note.md", "local"); await cloud.putFile("/Obsidian/note.md", "remote");
+    const originalStat = vault.adapter.stat;
+    let occupied: string | undefined;
+    const stat = vi.spyOn(vault.adapter, "stat").mockImplementation(async path => {
+      if (path.includes("(冲突文件-")) {
+        occupied = path; vault.putFile(path, "arrived during preflight");
+      }
+      return originalStat(path);
+    });
+    await expect(synchronize(engine)).rejects.toThrow();
+    expect(occupied).toBeDefined(); expect(vault.text(occupied!)).toBe("arrived during preflight");
+    expect(vault.text("note.md")).toBe("local"); expect(cloud.text("/Obsidian/note.md")).toBe("remote");
+    expect(db.listUnresolvedConflicts()).toEqual([]);
+    stat.mockRestore();
+  });
+
+  it("recovers a shortened conflict with its original naming metadata after shutdown", async () => {
+    const { vault, cloud, engine, db, settings } = await harness();
+    settings.deviceName = "命名设备";
+    const original = "需求说明" + "长".repeat(73) + "最终版.md";
+    vault.putFile(original, "local"); await cloud.putFile(`/Obsidian/${original}`, "remote");
+    let planned: { conflictPath: string; conflictMetadata: { namedAt: number; nameShortened: boolean } } | undefined;
+    vault.afterRename = (_source, destination) => {
+      if (destination.includes("(冲突文件-")) {
+        vault.afterRename = undefined; engine.cancel(); throw new Error("shutdown after preserving local");
+      }
+    };
+    await engine.synchronize(false, async tasks => {
+      planned = (tasks.find(task => task.path === original && task.kind === "download")!.payload as typeof planned);
+      return new Set(tasks.map(task => task.id));
+    });
+    expect(planned?.conflictMetadata.nameShortened).toBe(true);
+    const SQL = await initSqlJs({ locateFile: () => "node_modules/sql.js/dist/sql-wasm.wasm" });
+    const reopened = new SyncDatabase(new SQL.Database(db.export()));
+    reopened.recoverInterruptedTasks(); reopened.makeRetryTasksRunnable();
+    settings.deviceName = "重试时的新设备名";
+    const restarted = new SyncEngine(vault as never, reopened, cloud.api as never, cloud.uploader as never,
+      cloud.downloader as never, () => settings, "42:vault", () => undefined);
+    await synchronize(restarted);
+    expect(reopened.listUnresolvedConflicts()).toEqual([expect.objectContaining({
+      originalPath: original, sourcePath: original, conflictPath: planned!.conflictPath, kind: "file", deviceName: "命名设备",
+      namedAt: planned!.conflictMetadata.namedAt, nameShortened: true,
+    })]);
+    expect(vault.text(planned!.conflictPath)).toBe("local");
+    expect(vault.text(original)).toBe("remote");
+    expect(cloud.paths()).toEqual(vault.paths());
+    await synchronize(restarted);
+    expect(reopened.listUnresolvedConflicts()).toHaveLength(1);
+  });
+
+  it("preserves both sides when an extension leaves no room for a conflict name", async () => {
+    const { vault, cloud, engine, db } = await harness();
+    const original = `a.${"x".repeat(240)}`;
+    vault.putFile(original, "local"); await cloud.putFile(`/Obsidian/${original}`, "remote");
+    await expect(synchronize(engine)).rejects.toThrow("扩展名与冲突后缀");
+    expect(vault.paths()).toEqual([original]); expect(vault.text(original)).toBe("local");
+    expect(cloud.paths()).toEqual([original]); expect(cloud.text(`/Obsidian/${original}`)).toBe("remote");
+    expect(db.listUnresolvedConflicts()).toEqual([]);
+  });
+
+  it.each([false, true])("protects invalid source names and their parent trees (directory=%s)", async directory => {
+    const { vault, cloud, engine, db, statuses } = await harness();
+    if (directory) { vault.mkdir("parent"); cloud.mkdir("/Obsidian/parent"); }
+    const original = `${directory ? "parent/" : ""}${"a".repeat(256)}`;
+    vault.putFile(original, "local"); await cloud.putFile(`/Obsidian/${original}`, "remote");
+    await synchronize(engine);
+    expect(vault.text(original)).toBe("local"); expect(cloud.text(`/Obsidian/${original}`)).toBe("remote");
+    expect(db.listUnresolvedConflicts()).toEqual([]);
+    expect(statuses.at(-1)?.fileFailures).toEqual(expect.arrayContaining([expect.objectContaining({ path: original })]));
+  });
+
+  it.each(["remote-file", "remote-deletion"])("leaves the local directory intact when a descendant full path fails preflight (%s)", async remoteState => {
+    const { vault, cloud, engine, db, settings } = await harness();
+    vault.mkdir("folder"); vault.mkdir("folder/nested"); vault.putFile("folder/nested/child.md", "base");
+    await synchronize(engine);
+    vault.putFile("folder/nested/child.md", "local edit");
+    cloud.remove("/Obsidian/folder");
+    if (remoteState === "remote-file") await cloud.putFile("/Obsidian/folder", "remote file");
+    const originalStat = vault.adapter.stat;
+    const failedTargets: string[] = [];
+    const stat = vi.spyOn(vault.adapter, "stat").mockImplementation(async path => {
+      if (path.includes("(冲突文件夹-") && path.endsWith("/nested/child.md")) {
+        failedTargets.push(path); throw new Error("ENAMETOOLONG: descendant full path");
+      }
+      return originalStat(path);
+    });
+    await expect(synchronize(engine)).rejects.toThrow();
+    expect(failedTargets).toHaveLength(1);
+    expect(vault.text("folder/nested/child.md")).toBe("local edit");
+    expect(vault.paths().some(path => path.includes("(冲突文件夹-"))).toBe(false);
+    expect(db.listUnresolvedConflicts()).toEqual([]);
+    if (remoteState === "remote-file") expect(cloud.text("/Obsidian/folder")).toBe("remote file");
+    else expect(cloud.paths()).toEqual([]);
+    const targetRoot = failedTargets[0]!.split("/")[0]!;
+    stat.mockRestore(); db.retryFailedTasks();
+    const restarted = new SyncEngine(vault as never, db, cloud.api as never, cloud.uploader as never,
+      cloud.downloader as never, () => settings, "42:vault", () => undefined);
+    await synchronize(restarted);
+    expect(vault.text(`${targetRoot}/nested/child.md`)).toBe("local edit");
+    expect(db.listUnresolvedConflicts()).toEqual([expect.objectContaining({ conflictPath: targetRoot, kind: "directory" })]);
+    expect(cloud.paths()).toEqual(vault.paths());
+  });
+
+  it("protects a newly excluded descendant before a directory conflict executes", async () => {
+    const { vault, cloud, engine, db, settings } = await harness();
+    settings.filterRules = [{ id: "ignore", enabled: true, action: "exclude", pattern: "**/hidden.md", caseSensitive: false }];
+    vault.mkdir("folder"); vault.putFile("folder/visible.md", "local");
+    await cloud.putFile("/Obsidian/folder", "remote");
+    const originalStat = vault.adapter.stat;
+    const stat = vi.spyOn(vault.adapter, "stat").mockImplementation(async path => {
+      if (path.includes("(冲突文件夹-") && path.endsWith("/hidden.md")) throw new Error("ENAMETOOLONG");
+      return originalStat(path);
+    });
+    // An excluded child arriving after planning must block the directory conflict before any rename.
+    await expect(engine.synchronize(false, async tasks => {
+      vault.putFile("folder/hidden.md", "excluded");
+      return new Set(tasks.map(task => task.id));
+    })).resolves.toBe(true);
+    expect(vault.text("folder/hidden.md")).toBe("excluded"); expect(vault.text("folder/visible.md")).toBe("local");
+    expect(cloud.text("/Obsidian/folder")).toBe("remote"); expect(db.listUnresolvedConflicts()).toEqual([]);
+    stat.mockRestore();
+  });
+
+  it("does not replace the original when saving its conflict copy fails", async () => {
+    const { vault, cloud, engine, db } = await harness();
+    vault.putFile("note.md", "local"); await cloud.putFile("/Obsidian/note.md", "remote");
+    const rename = vi.spyOn(vault, "rename").mockRejectedValueOnce(new Error("rename failed"));
+    await expect(synchronize(engine)).rejects.toThrow();
+    expect(vault.text("note.md")).toBe("local"); expect(cloud.text("/Obsidian/note.md")).toBe("remote");
+    expect(db.listUnresolvedConflicts()).toEqual([]);
+    rename.mockRestore();
+  });
+
+  it.each(["local", "remote"])("preserves both types after only the %s side replaces a tracked file with a directory", async changedSide => {
+    const { vault, cloud, engine } = await harness();
+    vault.putFile("item.md", "original file"); await synchronize(engine);
+    if (changedSide === "local") {
+      vault.delete("item.md"); vault.mkdir("item.md"); vault.mkdir("item.md/nested");
+      vault.putFile("item.md/nested/child.md", "local tree");
+    } else {
+      cloud.remove("/Obsidian/item.md"); cloud.mkdir("/Obsidian/item.md"); cloud.mkdir("/Obsidian/item.md/nested");
+      await cloud.putFile("/Obsidian/item.md/nested/child.md", "remote tree");
+    }
+    await synchronize(engine);
+    const copy = vault.paths().find(path => path.includes("(冲突文件") && !path.includes("/"))!;
+    expect(copy).toBeDefined();
+    if (changedSide === "local") {
+      expect(copy).toMatch(/^item\.md \(冲突文件夹-/);
+      expect(vault.text(`${copy}/nested/child.md`)).toBe("local tree");
+      expect(vault.text("item.md")).toBe("original file");
+    } else {
+      expect(vault.text(copy)).toBe("original file"); expect(vault.text("item.md/nested/child.md")).toBe("remote tree");
+    }
+    expect(cloud.paths()).toEqual(vault.paths());
+    await synchronize(engine);
+    expect(vault.paths().filter(path => path.includes("(冲突文件") && !path.includes("/"))).toHaveLength(1);
+  });
+
+  it("restores the full remotely edited tree after local directory deletion", async () => {
+    const { vault, cloud, engine, db } = await harness();
+    vault.mkdir("folder"); vault.putFile("folder/unchanged.md", "base"); vault.putFile("folder/edited.md", "base");
+    await synchronize(engine);
+    vault.delete("folder"); await cloud.putFile("/Obsidian/folder/edited.md", "remote edit");
+    await cloud.putFile("/Obsidian/folder/new.md", "remote new");
+    await synchronize(engine);
+    expect(vault.text("folder/unchanged.md")).toBe("base");
+    expect(vault.text("folder/edited.md")).toBe("remote edit"); expect(vault.text("folder/new.md")).toBe("remote new");
+    expect(vault.paths().some(path => path.includes("(冲突文件"))).toBe(false);
+    expect(cloud.paths()).toEqual(vault.paths()); expect(db.listUnresolvedConflicts()).toHaveLength(0);
+    await synchronize(engine); expect(cloud.paths()).toEqual(vault.paths());
+  });
+
+  it("downloads both versions to a second device without creating another conflict", async () => {
+    const first = await harness();
+    first.vault.putFile("note.md", "local"); await first.cloud.putFile("/Obsidian/note.md", "remote");
+    await synchronize(first.engine);
+    const second = await harness();
+    const engine = new SyncEngine(second.vault as never, second.db, first.cloud.api as never, first.cloud.uploader as never,
+      first.cloud.downloader as never, () => second.settings, "42:second", () => undefined);
+    await synchronize(engine);
+    expect(second.vault.paths()).toEqual(first.vault.paths());
+    for (const path of first.vault.paths()) expect(second.vault.text(path)).toBe(first.vault.text(path));
+    expect(second.db.listUnresolvedConflicts()).toHaveLength(0);
+  });
+
+  it("reuses an existing conflict path unchanged and resolves a naming collision with a sequence", async () => {
+    const { vault, cloud, engine, db } = await harness();
+    vault.putFile("note.md", "local"); await cloud.putFile("/Obsidian/note.md", "remote");
+    // A previously saved task can carry an older naming format.
+    db.enqueue({ id: "legacy-conflict", kind: "download", path: "note.md",
+      payload: { conflict: true, conflictPath: "旧名称 (conflict-旧设备-20200101-000000).md" } });
+    await synchronize(engine);
+    const oldCopy = "旧名称 (conflict-旧设备-20200101-000000).md";
+    expect(vault.text(oldCopy)).toBe("local"); expect(cloud.text(`/Obsidian/${oldCopy}`)).toBe("local");
+    vault.putFile("note.md", "local second edit"); await cloud.putFile("/Obsidian/note.md", "remote second edit");
+    const { buildConflictPath } = await import("../src/domain/paths.js");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date(2026, 11, 4, 23, 13));
+      const occupied = buildConflictPath("note.md", "电脑", new Date(), 0);
+      const sequenced = buildConflictPath("note.md", "电脑", new Date(), 1);
+      const settings = { ...DEFAULT_SETTINGS, deviceName: "电脑", remoteRoot: "/Obsidian/", ownerQid: "42" };
+      const renamedEngine = new SyncEngine(vault as never, db, cloud.api as never, cloud.uploader as never,
+        cloud.downloader as never, () => settings, "42:vault", () => undefined);
+      vault.putFile(occupied, "existing file"); await cloud.putFile(`/Obsidian/${occupied}`, "existing file");
+      await synchronize(renamedEngine);
+      expect(vault.text(occupied)).toBe("existing file"); expect(vault.text(sequenced)).toBe("local second edit");
+      expect(cloud.paths()).toEqual(vault.paths());
+    } finally { vi.useRealTimers(); }
+  });
+
+
+  it("converges identical edits without copies and only copies a conflicting leaf", async () => {
+    const { vault, cloud, engine, db } = await harness();
+    vault.mkdir("notes"); cloud.mkdir("/Obsidian/notes");
+    for (const name of ["same.md", "different.md", "unchanged.md"]) {
+      vault.putFile(`notes/${name}`, "base"); await cloud.putFile(`/Obsidian/notes/${name}`, "base");
+    }
+    await synchronize(engine);
+    vault.putFile("notes/same.md", "same edit"); await cloud.putFile("/Obsidian/notes/same.md", "same edit");
+    vault.putFile("notes/different.md", "local edit"); await cloud.putFile("/Obsidian/notes/different.md", "remote edit");
+    await synchronize(engine);
+    const copies = vault.paths().filter(path => path.includes("(冲突文件"));
+    expect(copies).toHaveLength(1);
+    expect(copies[0]).toMatch(/^notes\/different \(冲突文件-/);
+    expect(vault.text(copies[0]!)).toBe("local edit");
+    expect(vault.text("notes/same.md")).toBe("same edit");
+    expect(db.getBase("notes/same.md")?.hash).toBe(cloud.entries.get("/Obsidian/notes/same.md")?.hash);
+    expect(cloud.paths()).toEqual(vault.paths());
+    await synchronize(engine);
+    expect(db.listUnresolvedConflicts()).toHaveLength(1);
+  });
+
+  it.each(["长".repeat(84) + ".md", "é".repeat(126) + ".md"])("shortens long conflict names and keeps extension: %s", async name => {
+    const { vault, cloud, engine } = await harness();
+    vault.putFile(name, "local"); await cloud.putFile(`/Obsidian/${name}`, "remote");
+    await synchronize(engine);
+    const copy = vault.paths().find(path => path.includes("(冲突文件"))!;
+    expect(encoder.encode(copy).length).toBeLessThanOrEqual(255);
+    expect(copy).toMatch(/ \(冲突文件-.*\)\.md$/);
+    expect(vault.text(copy)).toBe("local");
+    expect(vault.text(name)).toBe("remote");
+    expect(cloud.paths()).toEqual(vault.paths());
+  });
+
+  it.each(["download", "commit", "upload", "cancel", "preserve"])("keeps both versions and resumes after %s failure with the persisted path", async failure => {
+    const { vault, cloud, engine, db, settings } = await harness();
+    vault.putFile("note.md", "local"); await cloud.putFile("/Obsidian/note.md", "remote");
+    let copy: string | undefined;
+    const download = vi.spyOn(cloud.downloader, "download");
+    if (failure === "download") download.mockRejectedValueOnce(new Error("download failed"));
+    if (failure === "cancel") download.mockImplementationOnce(async () => { engine.cancel(); throw new Error("cancelled download"); });
+    if (failure === "commit") vault.failAtomicReplacement = true;
+    if (failure === "preserve") vault.afterRename = (_source, destination) => {
+      if (destination.includes("(冲突文件")) { vault.afterRename = undefined; engine.cancel(); throw new Error("shutdown after preserving local"); }
+    };
+    const run = engine.synchronize(false, async tasks => {
+      copy = (tasks.find(task => task.path === "note.md" && task.kind === "download")?.payload as { conflictPath?: string }).conflictPath;
+      if (failure === "upload") cloud.failUploadPath = `/Obsidian/${copy}`;
+      return new Set(tasks.map(task => task.id));
+    });
+    if (failure === "cancel" || failure === "preserve") await run; else await expect(run).rejects.toThrow();
+    expect(copy).toBeDefined();
+    expect([vault.text("note.md"), vault.text(copy!)]).toContain("local");
+    if (failure === "download" || failure === "cancel") {
+      expect(vault.text("note.md")).toBe("local"); expect(vault.text(copy!)).toBeUndefined();
+    }
+    cloud.failUploadPath = undefined; download.mockRestore();
+    const SQL = await initSqlJs({ locateFile: () => "node_modules/sql.js/dist/sql-wasm.wasm" });
+    const reopened = new SyncDatabase(new SQL.Database(db.export()));
+    reopened.recoverInterruptedTasks(); reopened.makeRetryTasksRunnable();
+    const restarted = new SyncEngine(vault as never, reopened, cloud.api as never, cloud.uploader as never,
+      cloud.downloader as never, () => settings, "42:vault", () => undefined);
+    await restarted.synchronize(true, async tasks => new Set(tasks.map(task => task.id)));
+    expect(vault.text("note.md")).toBe("remote"); expect(vault.text(copy!)).toBe("local");
+    expect(cloud.text(`/Obsidian/${copy}`)).toBe("local");
+    expect(vault.paths().filter(path => path.includes("(冲突文件"))).toEqual([copy]);
+    expect(vault.paths().some(path => path.includes(".yunpan-sync-"))).toBe(false);
+    await synchronize(restarted);
+    expect(reopened.listUnresolvedConflicts()).toHaveLength(1);
+    expect(cloud.paths()).toEqual(vault.paths());
+  });
+
+  it.each(["note.md", "remote.md"])("preserves a changed local type during a known rename to %s", async remoteName => {
+    const { vault, cloud, engine } = await harness();
+    vault.mkdir("note.md"); vault.putFile("note.md/child.md", "base");
+    cloud.mkdir("/Obsidian/note.md"); await cloud.putFile("/Obsidian/note.md/child.md", "base");
+    await synchronize(engine);
+    await vault.rename(vault.getAbstractFileByPath("note.md")!, "local.md"); engine.recordRename("note.md", "local.md");
+    vault.delete("local.md"); vault.putFile("local.md", "local file");
+    if (remoteName !== "note.md") cloud.rename("/Obsidian/note.md", `/Obsidian/${remoteName}`);
+    await synchronize(engine);
+    const copy = vault.paths().find(path => path.includes("(冲突文件"))!;
+    expect(vault.text(copy)).toBe("local file"); expect(vault.text(`${remoteName}/child.md`)).toBe("base");
+    expect(cloud.paths()).toEqual(vault.paths());
+    await synchronize(engine);
+    expect(vault.paths().filter(path => path.includes("(冲突文件"))).toHaveLength(1);
+  });
+
+  it("restores a remotely modified file after local deletion without an empty copy", async () => {
+    const { vault, cloud, engine, db } = await harness();
+    vault.putFile("note.md", "base"); await synchronize(engine);
+    vault.delete("note.md"); await cloud.putFile("/Obsidian/note.md", "remote edit");
+    await synchronize(engine);
+    expect(vault.paths()).toEqual(["note.md"]); expect(vault.text("note.md")).toBe("remote edit");
+    expect(db.listUnresolvedConflicts()).toHaveLength(0);
+    vault.delete("note.md"); cloud.remove("/Obsidian/note.md"); await synchronize(engine);
+    expect(db.getBase("note.md")).toBeUndefined(); expect(vault.paths()).toEqual([]);
+  });
+
+  it("preserves changed descendants when the remote parent directory was deleted", async () => {
+    const { vault, cloud, engine } = await harness();
+    vault.mkdir("folder"); vault.putFile("folder/note.md", "base"); await synchronize(engine);
+    vault.putFile("folder/note.md", "local edit"); cloud.remove("/Obsidian/folder");
+    await synchronize(engine);
+    expect([...vault.entries.values()].some(entry => entry.kind === "file" && decoder.decode(entry.data) === "local edit")).toBe(true);
+    expect(cloud.paths()).toEqual(vault.paths());
+    await synchronize(engine);
+    expect(cloud.paths()).toEqual(vault.paths());
+  });
+
+  it.each(["both", "old-only", "new-only"])("recovers an Android case rename with %s cached spellings and a lost event", async cache => {
+    const { vault, cloud, engine, db, statuses } = await harness();
+    vault.caseInsensitive = true;
+    vault.putFile("note.md", "keep"); await synchronize(engine);
+    const nid = db.getBase("note.md")!.nid;
+    const old = vault.getFileByPath("note.md")!;
+    // A user/OS rename that has reached disk, with Obsidian's old TFile still alive.
+    const content = vault.entries.get("note.md")!;
+    vault.entries.delete("note.md"); vault.entries.set("Note.md", content);
+    const current = vault.getFileByPath("Note.md")!;
+    vault.loadedFilesOverride = cache === "both" ? [old, current] : [cache === "old-only" ? old : current];
+    vault.useCachedLookups = true;
+    const trash = vi.spyOn(vault, "trash");
+    const remove = vi.spyOn(vault.adapter, "remove");
+
+    await synchronize(engine);
+    await synchronize(engine); // still stale: no extra tasks or conflict copies
+    expect(vault.paths()).toEqual(["Note.md"]);
+    expect(vault.text("Note.md")).toBe("keep");
+    expect(cloud.paths()).toEqual(["Note.md"]);
+    expect(cloud.entries.get("/Obsidian/Note.md")!.nid).toBe(nid);
+    expect(trash).not.toHaveBeenCalled(); expect(remove).not.toHaveBeenCalled();
+    expect(db.listPendingTasks()).toEqual([]); expect(db.listUnresolvedConflicts()).toEqual([]);
+    expect(statuses.at(-1)?.phase).toBe("idle");
+  });
+
+  it.each(["upload", "download", "delete", "local-rename"] as const)("replans a stale %s task against the real Android file", async kind => {
+    const { vault, cloud, engine, db } = await harness();
+    vault.caseInsensitive = true;
+    vault.putFile("note.md", "base"); await synchronize(engine);
+    const base = db.getBase("note.md")!;
+    const old = vault.getFileByPath("note.md")!;
+    vault.entries.set("Note.md", vault.entries.get("note.md")!); vault.entries.delete("note.md");
+    if (kind === "upload") vault.putFile("Note.md", "local edit");
+    if (kind === "download") await cloud.putFile("/Obsidian/note.md", "remote edit");
+    db.enqueue({ id: "stale-case-task", kind: kind === "delete" ? "download" : kind,
+      path: "note.md", nid: base.nid, payload: { base, local: base,
+        ...(kind === "delete" ? { remoteDeleted: true } : {}),
+        ...(kind === "local-rename" ? { destination: "obsolete.md", remote: base } : {}) } });
+    db.failTask("stale-case-task", "missing old cache path");
+    vault.loadedFilesOverride = [old, vault.getFileByPath("Note.md")!]; vault.useCachedLookups = true;
+    await synchronize(engine);
+    expect(vault.text("Note.md")).toBe(kind === "upload" ? "local edit" : kind === "download" ? "remote edit" : "base");
+    expect(cloud.paths()).toEqual(["Note.md"]);
+    expect(vault.paths()).toEqual(["Note.md"]);
+    expect(db.listPendingTasks()).toEqual([]);
+    await synchronize(engine);
+    expect(db.listUnresolvedConflicts()).toEqual([]);
+  });
+
+  it("automatically retries a valid persisted cloud rename with a stale local source spelling", async () => {
+    const { vault, cloud, engine, db } = await harness();
+    vault.caseInsensitive = true; vault.putFile("note.md", "keep"); await synchronize(engine);
+    const base = db.getBase("note.md")!;
+    const old = vault.getFileByPath("note.md")!;
+    vault.entries.set("Note.md", vault.entries.get("note.md")!); vault.entries.delete("note.md");
+    cloud.rename("/Obsidian/note.md", "/Obsidian/Remote.md");
+    db.enqueue({ id: "old-local-rename", kind: "local-rename", path: "note.md", nid: base.nid,
+      payload: { destination: "Remote.md", base, local: base, remote: base } });
+    db.failTask("old-local-rename", "missing old path");
+    vault.loadedFilesOverride = [old, vault.getFileByPath("Note.md")!]; vault.useCachedLookups = true;
+    await synchronize(engine); await synchronize(engine);
+    expect(vault.paths()).toEqual(["Remote.md"]); expect(vault.text("Remote.md")).toBe("keep");
+    expect(cloud.paths()).toEqual(["Remote.md"]); expect(db.listPendingTasks()).toEqual([]);
+  });
+
+  it("recovers a case-renamed folder and all children after reopening the database", async () => {
+    const { vault, cloud, engine, db, settings } = await harness();
+    vault.caseInsensitive = true;
+    vault.mkdir("folder"); vault.mkdir("folder/sub"); vault.putFile("folder/sub/keep.md", "keep");
+    await synchronize(engine);
+    const old = vault.getAllLoadedFiles();
+    for (const [path, entry] of [...vault.entries]) {
+      vault.entries.delete(path); vault.entries.set(path.replace(/^folder/, "Folder"), entry);
+    }
+    // The new folder has been cached, while its descendants still carry old paths.
+    vault.loadedFilesOverride = [...old, vault.getAbstractFileByPath("Folder")!]; vault.useCachedLookups = true;
+    const SQL = await initSqlJs({ locateFile: () => "node_modules/sql.js/dist/sql-wasm.wasm" });
+    const reopened = new SyncDatabase(new SQL.Database(db.export())); reopened.recoverInterruptedTasks();
+    const restarted = new SyncEngine(vault as never, reopened, cloud.api as never, cloud.uploader as never,
+      cloud.downloader as never, () => settings, "42:vault", () => undefined, undefined, undefined, async () => cloud.quota);
+    await synchronize(restarted); await synchronize(restarted);
+    expect(vault.text("Folder/sub/keep.md")).toBe("keep");
+    expect(vault.paths()).toEqual(["Folder", "Folder/sub", "Folder/sub/keep.md"]);
+    expect(cloud.paths()).toEqual(vault.paths());
+    expect(reopened.listPendingTasks()).toEqual([]); expect(reopened.listUnresolvedConflicts()).toEqual([]);
+  });
+
+  it("downloads a remote case rename while stale cache aliases survive", async () => {
+    const { vault, cloud, engine, db } = await harness();
+    vault.caseInsensitive = true; vault.putFile("note.md", "base"); await synchronize(engine);
+    vault.loadedFilesOverride = [vault.getFileByPath("note.md")!, new TestFile("Note.md", vault.getFileByPath("note.md")!.stat)];
+    vault.useCachedLookups = true;
+    cloud.rename("/Obsidian/note.md", "/Obsidian/Note.md");
+    await cloud.putFile("/Obsidian/Note.md", "remote edit");
+    const cachedRename = vi.spyOn(vault, "rename");
+    await synchronize(engine); await synchronize(engine);
+    expect(vault.paths()).toEqual(["Note.md"]); expect(vault.text("Note.md")).toBe("remote edit");
+    expect(vault.getAllLoadedFiles().filter(file => pathKeyForTest(file.path) === pathKeyForTest("Note.md"))).toHaveLength(1);
+    expect(vault.getAllLoadedFiles().some(file => file.path === "note.md")).toBe(false);
+    expect(cloud.paths()).toEqual(["Note.md"]); expect(db.listPendingTasks()).toEqual([]);
+    expect(cachedRename).toHaveBeenCalled();
+  });
+
+  it("removes a stale case alias from Obsidian cache objects without deleting the disk file", async () => {
+    const { vault, engine } = await harness();
+    vault.caseInsensitive = true;
+    vault.putFile("note.md", "keep");
+    const current = vault.getFileByPath("note.md")!;
+    const stale = new TestFile("Note.md", current.stat);
+    const parent = new TestFolder("");
+    (parent as unknown as { children: TAbstractFile[] }).children = [current, stale];
+    Object.assign(current, { parent });
+    Object.assign(stale, { parent });
+    const fileMap = new Map<unknown, unknown>([["note.md", current], ["Note.md", stale]]);
+    Object.assign(vault as unknown as object, { fileMap });
+
+    const removed = (engine as unknown as { removeStaleCachedObject(file: TAbstractFile): boolean })
+      .removeStaleCachedObject(stale);
+
+    expect(removed).toBe(true);
+    expect(parent.children).toEqual([current]);
+    expect(fileMap.has("Note.md")).toBe(false);
+    expect(vault.text("note.md")).toBe("keep");
+  });
+
+  it("finishes an Android user rename when the filesystem kept the old spelling", async () => {
+    const { vault, cloud, engine, db } = await harness();
+    vault.caseInsensitive = true; vault.putFile("note.md", "keep"); await synchronize(engine);
+    const old = vault.getFileByPath("note.md")!;
+    vault.loadedFilesOverride = [old, new TestFile("Note.md", old.stat)]; vault.useCachedLookups = true;
+    engine.recordRename("note.md", "Note.md");
+    await synchronize(engine); await synchronize(engine);
+    expect(vault.paths()).toEqual(["Note.md"]); expect(vault.text("Note.md")).toBe("keep");
+    expect(cloud.paths()).toEqual(["Note.md"]); expect(db.listPendingTasks()).toEqual([]);
+  });
+
+  it("keeps both versions when Android and cloud rename to different case spellings", async () => {
+    const { vault, cloud, engine, db } = await harness();
+    vault.caseInsensitive = true; vault.putFile("note.md", "keep"); await synchronize(engine);
+    const old = vault.getFileByPath("note.md")!;
+    vault.entries.set("Note.md", vault.entries.get("note.md")!); vault.entries.delete("note.md");
+    engine.recordRename("note.md", "Note.md");
+    cloud.rename("/Obsidian/note.md", "/Obsidian/NOTE.md");
+    await cloud.putFile("/Obsidian/NOTE.md", "cloud edit");
+    vault.loadedFilesOverride = [old, vault.getFileByPath("Note.md")!]; vault.useCachedLookups = true;
+    await synchronize(engine); await synchronize(engine);
+    const copy = db.listUnresolvedConflicts()[0]?.conflictPath;
+    expect(copy).toBeDefined(); expect(vault.text(copy!)).toBe("keep");
+    expect(vault.text("NOTE.md")).toBe("cloud edit");
+    expect(cloud.paths()).toEqual(vault.paths()); expect(db.listPendingTasks()).toEqual([]);
+    expect(db.listUnresolvedConflicts()).toHaveLength(1);
+  });
+
+  it("preserves a local case rename if the remote file was deleted", async () => {
+    const { vault, cloud, engine, db } = await harness();
+    vault.caseInsensitive = true; vault.putFile("note.md", "keep"); await synchronize(engine);
+    const old = vault.getFileByPath("note.md")!;
+    vault.entries.set("Note.md", vault.entries.get("note.md")!); vault.entries.delete("note.md");
+    cloud.remove("/Obsidian/note.md");
+    vault.loadedFilesOverride = [old, vault.getFileByPath("Note.md")!];
+    await synchronize(engine);
+    const copy = db.listUnresolvedConflicts()[0]?.conflictPath;
+    expect(copy).toBeDefined(); expect(vault.text(copy!)).toBe("keep");
+    expect(cloud.text(`/Obsidian/${copy}`)).toBe("keep");
+    await synchronize(engine); // original cache remains stale after the conflict split
+    expect(vault.text(copy!)).toBe("keep"); expect(cloud.text(`/Obsidian/${copy}`)).toBe("keep");
+    expect(db.listUnresolvedConflicts()).toHaveLength(1);
+  });
+
+  it("still propagates a real remote deletion when the disk name did not change", async () => {
+    const { vault, cloud, engine, db } = await harness();
+    vault.caseInsensitive = true; vault.putFile("Note.md", "base"); await synchronize(engine);
+    vault.loadedFilesOverride = [vault.getFileByPath("Note.md")!, new TestFile("note.md", vault.getFileByPath("Note.md")!.stat)];
+    vault.useCachedLookups = true; cloud.remove("/Obsidian/Note.md");
+    await synchronize(engine);
+    expect(vault.paths()).toEqual([]); expect(cloud.paths()).toEqual([]);
+    await synchronize(engine); // stale cached TFiles must not bring the deleted file back
+    expect(vault.paths()).toEqual([]); expect(db.listPendingTasks()).toEqual([]);
+  });
+
+  it("stops safely on an unreadable adapter directory instead of trusting duplicate cache entries", async () => {
+    const { vault, cloud, engine } = await harness();
+    vault.putFile("Note.md", "keep");
+    vault.loadedFilesOverride = [vault.getFileByPath("Note.md")!, new TestFile("note.md", vault.getFileByPath("Note.md")!.stat)];
+    vault.adapter.list = async () => { throw new Error("directory unavailable"); };
+    await expect(synchronize(engine)).rejects.toThrow("directory unavailable");
+    expect(vault.text("Note.md")).toBe("keep"); expect(cloud.paths()).toEqual([]);
+  });
+
+  it("reports only a real on-disk case collision", async () => {
+    const { vault, engine } = await harness();
+    vault.putFile("Note.md", "one"); vault.putFile("note.md", "two");
+    await expect(synchronize(engine)).rejects.toThrow("case-insensitive path collision");
+    expect(vault.text("Note.md")).toBe("one"); expect(vault.text("note.md")).toBe("two");
+  });
+
   it("skips workspace content before reading or transferring it, while syncing other config", async () => {
     const { vault, cloud, engine, settings, db } = await harness();
     settings.syncObsidianConfig = true;
@@ -424,7 +1031,7 @@ describe("complete in-memory two-way synchronization", () => {
     vault.putFile("conflict.md", "local edit");
     await cloud.putFile("/Obsidian/conflict.md", "remote edit");
     await synchronize(engine);
-    const copy = vault.paths().find(path => path.startsWith("conflict (conflict-"));
+    const copy = vault.paths().find(path => path.startsWith("conflict (冲突文件-"));
     expect(copy).toBeDefined();
   });
 
@@ -810,7 +1417,171 @@ describe("complete in-memory two-way synchronization", () => {
     expect(statuses.at(-1)?.skippedFiles).toContainEqual(expect.objectContaining({ path: "growing.md" }));
   });
 
-  it.each(["bad:name.pdf", "CON.pdf", "a".repeat(256), "文".repeat(86), "emoji😀.md"])("refreshes scan-only errors after remotely renaming %s", async bad => {
+  it("does not silently skip incompatible files without a user decision", async () => {
+    const { vault, cloud, engine, db, statuses } = await harness();
+    const bad = `${"文".repeat(86)}.md`;
+    await cloud.putFile(`/Obsidian/${bad}`, "too long");
+    await cloud.putFile("/Obsidian/normal.md", "normal");
+    vault.putFile("local.md", "local");
+
+    expect(await engine.synchronize(false, async tasks => new Set(tasks.map(task => task.id)))).toBe(false);
+    expect(statuses.at(-1)).toMatchObject({ phase: "paused", failed: 0, skippedFiles: [] });
+    expect(statuses.some(status => status.phase === "confirmation" && status.pendingFiles?.[0]?.path === bad)).toBe(true);
+    expect(db.getLastSuccessfulSync()).toBeUndefined();
+    expect(vault.text("normal.md")).toBeUndefined();
+    expect(cloud.text("/Obsidian/local.md")).toBeUndefined();
+    expect(cloud.text(`/Obsidian/${bad}`)).toBe("too long");
+  });
+
+  it("waits for an explicit choice and asks again next run after a one-time skip", async () => {
+    const { vault, cloud, engine, statuses, settings } = await harness();
+    const bad = `${"文".repeat(86)}.md`;
+    await cloud.putFile(`/Obsidian/${bad}`, "too long");
+    await cloud.putFile("/Obsidian/normal.md", "normal");
+    const originalRules = structuredClone(settings.filterRules);
+    let decide!: (choices: ReadonlyMap<string, "skip">) => void;
+    let ready!: () => void;
+    const waiting = new Promise<void>(resolve => { ready = resolve; });
+    const syncing = engine.synchronize(false, async tasks => new Set(tasks.map(task => task.id)), async files => {
+      expect(files).toEqual([expect.objectContaining({ path: bad })]);
+      const decision = new Promise<ReadonlyMap<string, "skip">>(resolve => { decide = resolve; });
+      ready();
+      return decision;
+    });
+    await waiting;
+    expect(engine.isRunning()).toBe(true);
+    expect(statuses.at(-1)).toMatchObject({ phase: "confirmation", skippedFiles: [] });
+    expect(vault.paths()).toEqual([]);
+    decide(new Map([[bad, "skip"]]));
+    expect(await syncing).toBe(true);
+    expect(vault.text("normal.md")).toBe("normal");
+    expect(settings.filterRules).toEqual(originalRules);
+    expect(statuses.at(-1)).toMatchObject({ phase: "idle", message: "同步完成，已跳过 1 个文件", pendingFiles: [] });
+
+    const choose = vi.fn(async () => undefined);
+    expect(await engine.synchronize(false, undefined, choose)).toBe(false);
+    expect(choose).toHaveBeenCalledOnce();
+    expect(statuses.at(-1)?.phase).toBe("paused");
+  });
+
+  it("accepts mixed skip and saved permanent-ignore choices without affecting cloud files", async () => {
+    const { vault, cloud, engine, settings, statuses } = await harness();
+    const skipped = `${"文".repeat(86)}.md`;
+    const ignored = `${"长".repeat(86)}.md`;
+    for (const path of [skipped, ignored]) await cloud.putFile(`/Obsidian/${path}`, "content");
+    await cloud.putFile("/Obsidian/normal.md", "normal");
+    expect(await engine.synchronize(false, async tasks => new Set(tasks.map(task => task.id)), async () => {
+      settings.filterRules = [...settings.filterRules, { id: "ignore-long", enabled: true, action: "exclude", pattern: `/${ignored}`, caseSensitive: false }];
+      return new Map([[skipped, "skip" as const], [ignored, "ignore" as const]]);
+    })).toBe(true);
+    expect(statuses.at(-1)?.message).toBe("同步完成，已跳过 1 个文件");
+    expect(statuses.at(-1)?.skippedFiles).toEqual([expect.objectContaining({ path: skipped })]);
+    expect(vault.text("normal.md")).toBe("normal");
+    for (const path of [skipped, ignored]) expect(cloud.text(`/Obsidian/${path}`)).toBe("content");
+    const choose = vi.fn(async (files: readonly { path: string }[]) => {
+      expect(files.map(file => file.path)).toEqual([skipped]);
+      return new Map([[skipped, "skip" as const]]);
+    });
+    await engine.synchronize(false, undefined, choose);
+    expect(choose).toHaveBeenCalledOnce();
+  });
+
+  it("releases a pending file decision immediately when synchronization is cancelled", async () => {
+    const { cloud, engine, statuses } = await harness();
+    await cloud.putFile(`/Obsidian/${"文".repeat(86)}.md`, "content");
+    let ready!: () => void;
+    const waiting = new Promise<void>(resolve => { ready = resolve; });
+    const syncing = engine.synchronize(false, undefined, async () => {
+      ready();
+      return new Promise(() => undefined);
+    });
+    await waiting;
+    engine.cancel();
+    expect(await syncing).toBe(false);
+    expect(engine.isRunning()).toBe(false);
+    expect(statuses.at(-1)).toMatchObject({ phase: "paused", pendingFiles: [], skippedFiles: [] });
+  });
+
+  it("cancels the run when any incompatible file remains undecided", async () => {
+    const { vault, cloud, engine, statuses } = await harness();
+    await cloud.putFile(`/Obsidian/${"文".repeat(86)}.md`, "content");
+    await cloud.putFile("/Obsidian/normal.md", "normal");
+    expect(await engine.synchronize(false, async tasks => new Set(tasks.map(task => task.id)), async () => new Map())).toBe(false);
+    expect(statuses.at(-1)?.phase).toBe("paused");
+    expect(vault.paths()).toEqual([]);
+  });
+
+  it("skips an Android remote filename over 255 bytes only after confirmation while syncing other files", async () => {
+    const { vault, cloud, engine, settings, db, statuses } = await harness();
+    const bad = `${"文".repeat(86)}.md`;
+    await cloud.putFile(`/Obsidian/${bad}`, "too long");
+    await cloud.putFile("/Obsidian/normal.md", "normal");
+
+    await synchronize(engine);
+
+    expect(vault.text("normal.md")).toBe("normal");
+    expect(vault.text(bad)).toBeUndefined();
+    expect(cloud.text(`/Obsidian/${bad}`)).toBe("too long");
+    expect(db.listPendingTasks()).toEqual([]);
+    expect(db.listFailedTasks()).toEqual([]);
+    expect(statuses.at(-1)?.message).toBe("同步完成，已跳过 1 个文件");
+    expect(statuses.at(-1)?.skippedFiles).toContainEqual(expect.objectContaining({
+      path: bad, canIgnore: true, source: "remote",
+    }));
+  });
+
+  it("lists a skipped remote rename once while protecting its previous local path and baseline", async () => {
+    const { vault, cloud, engine, db, statuses } = await harness();
+    const previous = `${"文".repeat(30)}.md`;
+    const current = `${"文".repeat(86)}.md`;
+    await cloud.putFile(`/Obsidian/${previous}`, "content");
+    await synchronize(engine);
+    const base = db.getBase(previous);
+    cloud.rename(`/Obsidian/${previous}`, `/Obsidian/${current}`);
+    await cloud.putFile("/Obsidian/normal.md", "normal");
+
+    for (let run = 0; run < 2; run++) {
+      await synchronize(engine);
+      expect(statuses.at(-1)?.message).toBe("同步完成，已跳过 1 个文件");
+      expect(statuses.at(-1)?.skippedFiles).toEqual([
+        expect.objectContaining({ path: current, canIgnore: true, source: "remote" }),
+      ]);
+      expect(vault.text(previous)).toBe("content");
+      expect(vault.text(current)).toBeUndefined();
+      expect(vault.text("normal.md")).toBe("normal");
+      expect(cloud.text(`/Obsidian/${current}`)).toBe("content");
+      expect(cloud.text(`/Obsidian/${previous}`)).toBeUndefined();
+      expect(db.getBase(previous)).toEqual(base);
+      expect(db.listPendingTasks()).toEqual([]);
+      expect(db.listFailedTasks()).toEqual([]);
+    }
+
+    cloud.rename(`/Obsidian/${current}`, "/Obsidian/fixed.md");
+    await synchronize(engine);
+    expect(statuses.at(-1)?.skippedFiles).toEqual([]);
+    expect(vault.text("fixed.md")).toBe("content");
+    expect(vault.text(previous)).toBeUndefined();
+    expect(db.getBase(previous)).toBeUndefined();
+    expect(db.getBase("fixed.md")?.nid).toBe(base?.nid);
+  });
+
+  it("protects an Android remote directory over 255 bytes together with its descendants", async () => {
+    const { vault, cloud, engine, db, statuses } = await harness();
+    const directory = "文".repeat(86);
+    await cloud.api.call("File.mkdir", { fname: `/Obsidian/${directory}/` });
+    await cloud.putFile(`/Obsidian/${directory}/child.md`, "child");
+
+    await synchronize(engine);
+
+    expect(vault.paths()).toEqual([]);
+    expect(db.listPendingTasks()).toEqual([]);
+    expect(db.listFailedTasks()).toEqual([]);
+    expect(statuses.at(-1)?.skippedFiles).toEqual(expect.arrayContaining([
+      expect.objectContaining({ path: directory, canIgnore: true }),
+    ]));
+  });
+
+  it.each(["bad:name.pdf", "CON.pdf", "a".repeat(256), "emoji😀.md"])("refreshes scan-only errors after remotely renaming %s", async bad => {
     const { vault, cloud, engine, statuses } = await harness();
     const nid = await cloud.putFile(`/Obsidian/${bad}`, "content");
     await synchronize(engine);
@@ -908,7 +1679,7 @@ describe("complete in-memory two-way synchronization", () => {
     expect(other.vault.text("download")).toBe("data");
   });
 
-  it("uses current retry sizes, counts growth only and blocks missing capacity before any file operation", async () => {
+  it("uses current retry sizes, counts growth only and continues when quota metadata is missing", async () => {
     const { vault, cloud, engine, db } = await harness();
     vault.putFile("note", "base"); await synchronize(engine);
     vault.putFile("note", "12345"); cloud.quota.availableBytes = 0;
@@ -921,10 +1692,7 @@ describe("complete in-memory two-way synchronization", () => {
     expect(cloud.text("/Obsidian/note")).toBe("base");
     cloud.quota.availableBytes = 4; await synchronize(engine);
     vault.putFile("note", "1"); cloud.quota = { isVip: true };
-    const callCount = cloud.calls.length;
-    await expect(synchronize(engine)).rejects.toMatchObject({ kind: "unknown" });
-    expect(cloud.calls.slice(callCount).filter(c => c.startsWith("File.") && c !== "File.getList")).toEqual([]);
-    cloud.quota.availableBytes = 0; await synchronize(engine);
+    await expect(synchronize(engine)).resolves.toBeUndefined();
     expect(cloud.text("/Obsidian/note")).toBe("1");
   });
 
@@ -975,7 +1743,7 @@ describe("complete in-memory two-way synchronization", () => {
     cloud.quota.availableBytes = 5;
     await synchronize(engine);
     expect(cloud.paths()).toEqual(vault.paths());
-    const protectedPath = vault.paths().find(path => path.startsWith("same (conflict-") && !path.includes("/"))!;
+    const protectedPath = vault.paths().find(path => path.startsWith("same (冲突文件") && !path.includes("/"))!;
     expect(vault.text(localDirectory ? `${protectedPath}/child` : protectedPath)).toBe(localDirectory ? "child" : "local");
     expect(vault.text(localDirectory ? "same" : "same/child")).toBe("remote");
   });
@@ -998,6 +1766,120 @@ describe("complete in-memory two-way synchronization", () => {
     await synchronize(engine);
     expect(cloud.paths()).toEqual(vault.paths());
   });
+  it("applies a remote case-only rename on a case-sensitive vault without leaving the old name", async () => {
+    const { vault, cloud, engine, db } = await harness();
+    vault.putFile("Note.md", "base");
+    await synchronize(engine);
+    cloud.rename("/Obsidian/Note.md", "/Obsidian/note.md");
+    await synchronize(engine);
+    expect(vault.paths()).toEqual(["note.md"]);
+    expect(cloud.paths()).toEqual(["note.md"]);
+    await synchronize(engine);
+    expect(db.listPendingTasks()).toHaveLength(0);
+    expect(vault.paths()).toEqual(["note.md"]);
+  });
+
+  it.each([`${"长".repeat(84)}.md`, `${"é".repeat(126)}.md`])("downloads and replaces a file at the 255-byte segment limit (%s)", async name => {
+    const { vault, cloud, engine, db } = await harness();
+    expect(encoder.encode(name)).toHaveLength(255);
+    await cloud.putFile(`/Obsidian/${name}`, "long name");
+    await synchronize(engine);
+    expect(db.listPendingTasks()).toHaveLength(0);
+    expect(vault.text(name)).toBe("long name");
+    await cloud.putFile(`/Obsidian/${name}`, "updated long name");
+    await synchronize(engine);
+    expect(vault.text(name)).toBe("updated long name");
+    expect(vault.paths()).toEqual([name]);
+    expect(db.listFailedTasks()).toEqual([]);
+  });
+
+  it.each([true, false])("re-includes a subfolder in both directions with caseSensitive=%s", async caseSensitive => {
+    const { vault, cloud, engine, settings } = await harness();
+    settings.filterRules = [...settings.filterRules,
+      { id: "t-ex", enabled: true, action: "exclude", pattern: "私密/**", caseSensitive: false },
+      { id: "t-in", enabled: true, action: "include", pattern: "私密/保留/**", caseSensitive }];
+    vault.mkdir("私密"); vault.mkdir("私密/保留");
+    vault.putFile("私密/日记.md", "private"); vault.putFile("私密/保留/可同步.md", "keep");
+    cloud.mkdir("/Obsidian/私密"); cloud.mkdir("/Obsidian/私密/保留");
+    await cloud.putFile("/Obsidian/私密/保留/云端.md", "from cloud");
+    await cloud.putFile("/Obsidian/私密/云端私密.md", "remote private");
+    await synchronize(engine);
+    expect(cloud.text("/Obsidian/私密/保留/可同步.md")).toBe("keep");
+    expect(cloud.text("/Obsidian/私密/日记.md")).toBeUndefined();
+    expect(vault.text("私密/保留/云端.md")).toBe("from cloud");
+    expect(vault.text("私密/云端私密.md")).toBeUndefined();
+    expect(cloud.text("/Obsidian/私密/云端私密.md")).toBe("remote private");
+    // Second round: the re-included folder is now in the sync baseline and must still not prune its children.
+    vault.putFile("私密/保留/第二轮.md", "round two");
+    await cloud.putFile("/Obsidian/私密/保留/云端第二轮.md", "cloud round two");
+    await synchronize(engine);
+    expect(cloud.text("/Obsidian/私密/保留/第二轮.md")).toBe("round two");
+    expect(vault.text("私密/保留/云端第二轮.md")).toBe("cloud round two");
+  });
+
+  it("does not get stuck when the vault cache mtime differs slightly from the filesystem", async () => {
+    const { vault, cloud, engine, db } = await harness();
+    vault.putFile("photo.png", "pixels");
+    const stat = vault.adapter.stat;
+    // Obsidian mobile can cache an mtime a few milliseconds off from what the filesystem reports.
+    vault.adapter.stat = async (path) => { const value = await stat(path); return value?.type === "file" ? { ...value, mtime: value.mtime + 4 } : value; };
+    await synchronize(engine);
+    expect(db.listPendingTasks()).toHaveLength(0);
+    expect(cloud.text("/Obsidian/photo.png")).toBe("pixels");
+  });
+
+  it("renames a local directory remotely using directory paths", async () => {
+    const { vault, cloud, engine, db } = await harness();
+    vault.mkdir("folder"); vault.putFile("folder/note.md", "base");
+    await synchronize(engine);
+    await vault.rename(vault.getAbstractFileByPath("folder")!, "renamed");
+    engine.recordRename("folder", "renamed");
+    vault.putFile("after.md", "written after the rename");
+    await synchronize(engine);
+    expect(db.listPendingTasks()).toHaveLength(0);
+    expect(cloud.text("/Obsidian/renamed/note.md")).toBe("base");
+    expect(cloud.text("/Obsidian/after.md")).toBe("written after the rename");
+    expect(cloud.paths()).toEqual(vault.paths());
+  });
+
+  it("moves a local directory into another directory remotely", async () => {
+    const { vault, cloud, engine, db } = await harness();
+    vault.mkdir("folder"); vault.putFile("folder/note.md", "base"); vault.mkdir("archive");
+    await synchronize(engine);
+    await vault.rename(vault.getAbstractFileByPath("folder")!, "archive/folder-2026");
+    engine.recordRename("folder", "archive/folder-2026");
+    await synchronize(engine);
+    expect(db.listPendingTasks()).toHaveLength(0);
+    expect(cloud.text("/Obsidian/archive/folder-2026/note.md")).toBe("base");
+    expect(cloud.paths()).toEqual(vault.paths());
+  });
+
+  it.each(["move", "rename"])("recovers a failed directory %s without clearing tasks and then uploads new files", async failure => {
+    const { vault, cloud, engine, db } = await harness();
+    vault.mkdir("folder"); vault.putFile("folder/note.md", "base");
+    await synchronize(engine);
+    vault.mkdir("archive"); vault.mkdir("archive/2026");
+    await vault.rename(vault.getAbstractFileByPath("folder")!, "archive/2026/renamed");
+    engine.recordRename("folder", "archive/2026/renamed");
+    const call = cloud.api.call.bind(cloud.api);
+    const api = vi.spyOn(cloud.api, "call").mockImplementation(async (method, input) => {
+      if (method === (failure === "move" ? "File.move" : "File.rename")) throw new Error("network temporarily unavailable");
+      return call(method, input);
+    });
+    await expect(synchronize(engine)).rejects.toThrow();
+    const failed = db.listFailedTasks();
+    expect(failed).toHaveLength(1);
+    expect(vault.text("archive/2026/renamed/note.md")).toBe("base");
+    api.mockRestore();
+    vault.putFile("after.md", "after failure");
+    await engine.synchronize(true, async tasks => new Set(tasks.map(task => task.id)));
+    expect(db.listFailedTasks()).toEqual([]);
+    expect(db.listPendingTasks()).toEqual([]);
+    expect(cloud.text("/Obsidian/archive/2026/renamed/note.md")).toBe("base");
+    expect(cloud.text("/Obsidian/after.md")).toBe("after failure");
+    expect(cloud.paths()).toEqual(vault.paths());
+  });
+
   it("preserves a whole directory tree when both sides rename it differently", async () => {
     const { vault, cloud, engine, db } = await harness();
     vault.mkdir("folder"); vault.putFile("folder/note.md", "base");
@@ -1008,7 +1890,7 @@ describe("complete in-memory two-way synchronization", () => {
     vault.putFile("local-folder/new.md", "new local child");
     cloud.rename("/Obsidian/folder", "/Obsidian/remote-folder");
     await synchronize(engine);
-    const conflict = vault.paths().find(p => p.startsWith("local-folder (conflict-") && !p.includes("/"))!;
+    const conflict = vault.paths().find(p => p.startsWith("local-folder (冲突文件夹-") && !p.includes("/"))!;
     expect(conflict).toBeDefined();
     expect(vault.text(`${conflict}/note.md`)).toBe("base");
     expect(vault.text(`${conflict}/new.md`)).toBe("new local child");
@@ -1016,6 +1898,125 @@ describe("complete in-memory two-way synchronization", () => {
     expect(cloud.paths()).toEqual(vault.paths());
     await synchronize(engine);
     expect(db.listUnresolvedConflicts()).toHaveLength(1);
+  });
+
+  it.each([false, true])("keeps descendant rename events inside the directory conflict (children first: %s)", async (childrenFirst) => {
+    const { vault, cloud, engine, db } = await harness();
+    vault.mkdir("mac"); vault.mkdir("mac/nested");
+    vault.putFile("mac/流程.pdf", "pdf"); vault.putFile("mac/nested/note.md", "base");
+    cloud.mkdir("/Obsidian/mac"); cloud.mkdir("/Obsidian/mac/nested");
+    await cloud.putFile("/Obsidian/mac/流程.pdf", "pdf"); await cloud.putFile("/Obsidian/mac/nested/note.md", "base");
+    await synchronize(engine);
+    vault.childRenameEventsFirst = childrenFirst;
+    vault.onRename = (source, destination) => engine.recordRename(source, destination);
+    await vault.rename(vault.getAbstractFileByPath("mac")!, "mac-11");
+    cloud.rename("/Obsidian/mac", "/Obsidian/mac-yun");
+    await synchronize(engine);
+    const copy = vault.paths().find(p => p.startsWith("mac-11 (冲突文件夹-") && !p.includes("/"))!;
+    expect(copy).toBeDefined();
+    expect(vault.text(`${copy}/流程.pdf`)).toBe("pdf");
+    expect(vault.text(`${copy}/nested/note.md`)).toBe("base");
+    expect(vault.text("mac-yun/流程.pdf")).toBe("pdf");
+    expect(vault.text("mac-yun/nested/note.md")).toBe("base");
+    expect(db.listPendingTasks()).toEqual([]);
+    expect(db.listUnresolvedConflicts()).toHaveLength(1);
+    expect(cloud.paths()).toEqual(vault.paths());
+    await synchronize(engine);
+    expect(db.listUnresolvedConflicts()).toHaveLength(1);
+    expect(db.listPendingTasks()).toEqual([]);
+  });
+
+  it.each(["before", "after"])("preserves a child renamed %s its divergent parent rename", async timing => {
+    const { vault, cloud, engine, db } = await harness();
+    vault.mkdir("mac"); vault.putFile("mac/note.md", "local");
+    await synchronize(engine);
+    vault.onRename = (source, destination) => engine.recordRename(source, destination);
+    if (timing === "before") await vault.rename(vault.getFileByPath("mac/note.md")!, "mac/local.md");
+    await vault.rename(vault.getAbstractFileByPath("mac")!, "mac-11");
+    if (timing === "after") await vault.rename(vault.getFileByPath("mac-11/note.md")!, "mac-11/local.md");
+    cloud.rename("/Obsidian/mac", "/Obsidian/mac-yun");
+    await synchronize(engine);
+    const copy = db.listUnresolvedConflicts()[0]!.conflictPath;
+    expect(vault.text(`${copy}/local.md`)).toBe("local");
+    expect(vault.text("mac-yun/note.md")).toBe("local");
+    expect(cloud.paths()).toEqual(vault.paths());
+    expect(db.listUnresolvedConflicts()).toHaveLength(1);
+    expect(db.listPendingTasks()).toEqual([]);
+  });
+
+  it.each(["before-preserve", "after-preserve"])("replans deleted children after a directory conflict is interrupted %s", async phase => {
+    const { vault, cloud, engine, db, settings } = await harness();
+    vault.mkdir("mac"); vault.putFile("mac/keep.md", "keep"); vault.putFile("mac/remove.md", "remove");
+    await synchronize(engine);
+    vault.onRename = (source, destination) => engine.recordRename(source, destination);
+    await vault.rename(vault.getAbstractFileByPath("mac")!, "mac-11");
+    cloud.rename("/Obsidian/mac", "/Obsidian/mac-yun");
+    let copy = "";
+    if (phase === "after-preserve") vault.afterRename = (_source, destination) => {
+      if (destination.includes("(冲突文件")) { vault.afterRename = undefined; engine.cancel(); throw new Error("shutdown"); }
+    };
+    await engine.synchronize(false, async tasks => {
+      copy = (tasks.find(task => task.kind === "local-rename")!.payload as { conflictPath: string }).conflictPath;
+      return phase === "before-preserve" ? undefined : new Set(tasks.map(task => task.id));
+    });
+    vault.delete(`${phase === "before-preserve" ? "mac-11" : copy}/remove.md`);
+    const SQL = await initSqlJs({ locateFile: () => "node_modules/sql.js/dist/sql-wasm.wasm" });
+    const reopened = new SyncDatabase(new SQL.Database(db.export()));
+    reopened.recoverInterruptedTasks(); reopened.makeRetryTasksRunnable();
+    const restarted = new SyncEngine(vault as never, reopened, cloud.api as never, cloud.uploader as never,
+      cloud.downloader as never, () => settings, "42:vault", () => undefined, undefined, undefined, async () => cloud.quota);
+    vault.onRename = (source, destination) => restarted.recordRename(source, destination);
+    cloud.quota.availableBytes = 4;
+    await restarted.synchronize(true, async tasks => new Set(tasks.map(task => task.id)));
+    expect(vault.text(`${copy}/keep.md`)).toBe("keep");
+    expect(vault.text(`${copy}/remove.md`)).toBeUndefined();
+    expect(vault.text("mac-yun/remove.md")).toBe("remove");
+    expect(cloud.paths()).toEqual(vault.paths());
+    expect(reopened.listPendingTasks()).toEqual([]);
+    expect(reopened.listUnresolvedConflicts()).toHaveLength(1);
+    await synchronize(restarted);
+    expect(reopened.listUnresolvedConflicts()).toHaveLength(1);
+  });
+
+  it.each([false, true])("retires legacy failed child conflicts after the parent was preserved (copy deleted: %s)", async removeCopy => {
+    const { vault, cloud, engine, db, settings } = await harness();
+    vault.mkdir("mac"); vault.putFile("mac/keep.md", "keep"); vault.putFile("mac/remove.md", "remove");
+    await synchronize(engine);
+    const childBase = db.getBase("mac/keep.md")!;
+    await vault.rename(vault.getAbstractFileByPath("mac")!, "mac-11");
+    engine.recordRename("mac", "mac-11");
+    cloud.rename("/Obsidian/mac", "/Obsidian/mac-yun");
+    let parentId = "", copy = "";
+    await engine.synchronize(false, async tasks => {
+      const parent = tasks.find(task => task.kind === "local-rename")!;
+      parentId = parent.id; copy = (parent.payload as { conflictPath: string }).conflictPath;
+      return undefined;
+    });
+    // State left by the old executor: parent done, failed child rename, stale derived upload.
+    await vault.rename(vault.getAbstractFileByPath("mac-11")!, copy);
+    db.completeTask(parentId); db.recordConflict("mac-yun", copy);
+    db.deleteBaseTree("mac");
+    db.enqueue({ id: "legacy-child", kind: "local-rename", path: `${copy}/keep.md`, nid: childBase.nid,
+      payload: { destination: "mac-yun/keep.md", basePath: "mac/keep.md", local: childBase, remote: childBase,
+        conflict: true, conflictPath: "mac-11/keep (conflict-old).md" } });
+    db.failTask("legacy-child", "ENOENT: rename into missing mac-11");
+    vault.delete(removeCopy ? copy : `${copy}/remove.md`);
+    const SQL = await initSqlJs({ locateFile: () => "node_modules/sql.js/dist/sql-wasm.wasm" });
+    const reopened = new SyncDatabase(new SQL.Database(db.export()));
+    reopened.recoverInterruptedTasks(); reopened.makeRetryTasksRunnable();
+    const restarted = new SyncEngine(vault as never, reopened, cloud.api as never, cloud.uploader as never,
+      cloud.downloader as never, () => settings, "42:vault", () => undefined, undefined, undefined, async () => cloud.quota);
+    cloud.quota.availableBytes = removeCopy ? 0 : 4;
+    await restarted.synchronize(true, async tasks => new Set(tasks.map(task => task.id)));
+    expect(vault.text("mac-yun/keep.md")).toBe("keep");
+    expect(vault.text("mac-yun/remove.md")).toBe("remove");
+    expect(vault.text(`${copy}/keep.md`)).toBe(removeCopy ? undefined : "keep");
+    expect(vault.text(`${copy}/remove.md`)).toBeUndefined();
+    expect(cloud.paths()).toEqual(vault.paths());
+    expect(reopened.listPendingTasks()).toEqual([]);
+    expect(reopened.listUnresolvedConflicts()).toHaveLength(1);
+    await synchronize(restarted);
+    expect(reopened.listPendingTasks()).toEqual([]);
   });
 
   it("recovers after shutdown between protecting the local file and recording its conflict", async () => {
@@ -1026,7 +2027,7 @@ describe("complete in-memory two-way synchronization", () => {
     engine.recordRename("note.md", "local.md");
     cloud.rename("/Obsidian/note.md", "/Obsidian/remote.md");
     vault.afterRename = (_source, destination) => {
-      if (destination.includes("(conflict-")) { vault.afterRename = undefined; engine.cancel(); throw new Error("simulated shutdown"); }
+      if (destination.includes("(冲突文件")) { vault.afterRename = undefined; engine.cancel(); throw new Error("simulated shutdown"); }
     };
     await synchronize(engine);
     expect(db.listPendingTasks().some(task => task.state === "queued" && task.attempt === 0)).toBe(true);
@@ -1036,7 +2037,7 @@ describe("complete in-memory two-way synchronization", () => {
     const restarted = new SyncEngine(vault as never, reopened, cloud.api as never, cloud.uploader as never,
       cloud.downloader as never, () => settings, "42:vault", () => undefined);
     await synchronize(restarted);
-    expect(vault.paths().filter(p => p.includes("(conflict-"))).toHaveLength(1);
+    expect(vault.paths().filter(p => p.includes("(冲突文件"))).toHaveLength(1);
     expect(reopened.listUnresolvedConflicts()).toHaveLength(1);
     expect(vault.text("remote.md")).toBe("base");
     expect(cloud.paths()).toEqual(vault.paths());
@@ -1084,16 +2085,23 @@ describe("complete in-memory two-way synchronization", () => {
     expect(vault.text("local.md")).toBe("base");
   });
 
-  it("rejects a file-directory replacement even when both sides choose the same name", async () => {
+  it("preserves a file-directory replacement even when both sides choose the same name", async () => {
     const { vault, cloud, engine } = await harness();
     vault.putFile("note.md", "base"); await cloud.putFile("/Obsidian/note.md", "base");
     await synchronize(engine);
     await vault.rename(vault.getFileByPath("note.md")!, "same.md"); engine.recordRename("note.md", "same.md");
     cloud.rename("/Obsidian/note.md", "/Obsidian/same.md");
     vault.delete("same.md"); vault.mkdir("same.md");
-    await expect(synchronize(engine)).rejects.toThrow("重命名对象类型冲突");
-    expect(vault.getAbstractFileByPath("same.md")).toBeInstanceOf(TFolder);
-    expect(cloud.text("/Obsidian/same.md")).toBe("base");
+    vault.putFile("same.md/nested.md", "local tree");
+    await synchronize(engine);
+    const copy = vault.paths().find(path => path.includes("(冲突文件") && !path.includes("/"))!;
+    expect(vault.getAbstractFileByPath(copy)).toBeInstanceOf(TFolder);
+    expect(copy).toMatch(/^same\.md \(冲突文件夹-/);
+    expect(vault.text(`${copy}/nested.md`)).toBe("local tree");
+    expect(vault.text("same.md")).toBe("base");
+    expect(cloud.text(`/Obsidian/${copy}/nested.md`)).toBe("local tree");
+    await synchronize(engine);
+    expect(vault.paths().filter(path => path.includes("(冲突文件") && !path.includes("/"))).toHaveLength(1);
   });
 
   it("keeps known identity when a content upload does not return nid", async () => {
@@ -1113,7 +2121,7 @@ describe("complete in-memory two-way synchronization", () => {
     cloud.rename("/Obsidian/note.md", "/Obsidian/same.md");
     vault.putFile("same.md", "local edit"); await cloud.putFile("/Obsidian/same.md", "remote edit");
     await synchronize(engine);
-    const conflict = vault.paths().find(p => p.includes("(conflict-"))!;
+    const conflict = vault.paths().find(p => p.includes("(冲突文件"))!;
     expect(vault.text(conflict)).toBe("local edit");
     expect(vault.text("same.md")).toBe("remote edit");
   });
@@ -1197,7 +2205,7 @@ describe("complete in-memory two-way synchronization", () => {
     await cloud.putFile("/Obsidian/remote.md", "remote edit");
 
     await synchronize(engine);
-    const conflict = vault.paths().find((path) => path.startsWith("local (conflict-"));
+    const conflict = vault.paths().find((path) => path.startsWith("local (冲突文件-"));
     expect(conflict).toBeDefined();
     expect(vault.text(conflict!)).toBe("local edit");
     expect(vault.text("remote.md")).toBe("remote edit");
@@ -1417,7 +2425,7 @@ describe("complete in-memory two-way synchronization", () => {
 
     await synchronize(engine);
 
-    const conflict = vault.paths().find((path) => path.startsWith("note (conflict-"));
+    const conflict = vault.paths().find((path) => path.startsWith("note (冲突文件-"));
     expect(vault.text("note.md")).toBe("remote");
     expect(conflict).toBeDefined();
     expect(vault.text(conflict!)).toBe("local");
@@ -1441,7 +2449,7 @@ describe("complete in-memory two-way synchronization", () => {
 
     await synchronize(engine);
 
-    const conflict = vault.paths().find((path) => path.startsWith("note (conflict-"));
+    const conflict = vault.paths().find((path) => path.startsWith("note (冲突文件-"));
     expect(vault.paths()).toEqual([conflict]);
     expect(vault.text(conflict!)).toBe("local");
     expect(cloud.paths()).toEqual([conflict]);
@@ -1461,7 +2469,7 @@ describe("complete in-memory two-way synchronization", () => {
 
     await synchronize(engine);
 
-    const conflict = vault.paths().find((path) => path.startsWith("note (conflict-"));
+    const conflict = vault.paths().find((path) => path.startsWith("note (冲突文件-"));
     expect(vault.text("renamed.md")).toBe("base");
     expect(vault.text(conflict!)).toBe("local");
     expect(cloud.paths().sort()).toEqual([conflict, "renamed.md"].sort());

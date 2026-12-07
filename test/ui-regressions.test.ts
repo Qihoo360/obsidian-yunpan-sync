@@ -93,7 +93,81 @@ import type { SyncTask } from "../src/storage/database.js";
 import type { EngineStatus } from "../src/sync/engine.js";
 import type { FileTransferProgress } from "../src/sync/progress.js";
 import { SkippedFilesList } from "../src/ui/skipped-files.js";
+import { DEFAULT_SETTINGS } from "../src/settings.js";
+import type { SkippedFile } from "../src/sync/file-policy.js";
 import { WindowsPathError } from "../src/domain/paths.js";
+
+describe("incompatible remote files require an explicit choice", () => {
+  it.each(["modal", "sidebar"])("shows pending paths and decision buttons in the %s without marking them skipped", async surface => {
+    const fixture = harness();
+    const path = `${"文".repeat(86)}.md`;
+    const owner = Object.assign(fixture.owner, { app: {}, isSyncing: true, conflicts: [],
+      currentStatus: { phase: "confirmation", message: "部分云端文件无法下载，请选择处理方式", queued: 1, failed: 0,
+        skippedFiles: [], pendingFiles: [{ path, reason: "超过 Android 255 字节限制；云端文件仍保留", source: "remote", canIgnore: true }] },
+      skipIncompatiblePath: vi.fn(), cancelIncompatibleFiles: vi.fn(), ignoreSkippedPath: vi.fn(async () => undefined),
+      hideSyncProgress: vi.fn(), resumeSync: vi.fn(),
+    });
+    const modal = surface === "modal" ? new SyncProgressModal(owner as never) : undefined;
+    if (modal) modal.onOpen(); else await fixture.view.onOpen();
+    const root = modal ? modal.contentEl as unknown as InstanceType<typeof Element> : fixture.root;
+    expect(root.all().some(el => el.text === "待处理 1 项（请选择处理方式）")).toBe(true);
+    expect(root.all().some(el => el.text === path)).toBe(true);
+    expect(root.all().some(el => el.text.startsWith("已跳过"))).toBe(false);
+    const details = root.all().find(el => el.tag === "details")! as InstanceType<typeof Element> & { open: boolean };
+    expect(details.open).toBe(true);
+    for (const label of ["本次跳过", "永久忽略此文件", "取消同步"]) root.all().find(el => el.text === label)!.listeners.get("click")!();
+    expect(owner.skipIncompatiblePath).toHaveBeenCalledExactlyOnceWith(path);
+    expect(owner.ignoreSkippedPath).toHaveBeenCalledExactlyOnceWith(path);
+    expect(owner.cancelIncompatibleFiles).toHaveBeenCalledOnce();
+    if (modal) modal.onClose(); else await fixture.view.onClose();
+  });
+
+  function pendingPlugin(files: SkippedFile[]) {
+    const plugin = new YunpanSyncPlugin({} as never, {} as never);
+    const scheduleUi = vi.fn(); const showSyncProgress = vi.fn();
+    Object.assign(plugin, { settings: structuredClone(DEFAULT_SETTINGS), scheduleUi, showSyncProgress,
+      status: { phase: "confirmation", message: "请选择处理方式", queued: 0, failed: 0, pendingFiles: files, skippedFiles: [] },
+      syncStarting: {}, });
+    const signal = new AbortController();
+    const result = (plugin as unknown as { confirmIncompatibleFiles(files: SkippedFile[], signal: AbortSignal): Promise<unknown> })
+      .confirmIncompatibleFiles(files, signal.signal);
+    return { plugin, signal, result, showSyncProgress };
+  }
+  const file = (path: string): SkippedFile => ({ path, reason: "超过 Android 255 字节限制", source: "remote", canIgnore: true });
+
+  it("saves permanent exclusions before continuing and keeps one-time skips out of settings", async () => {
+    const first = `${"文".repeat(86)}.md`; const second = "second.md";
+    const { plugin, result, showSyncProgress } = pendingPlugin([file(first), file(second)]);
+    const saveData = vi.fn(async () => undefined); Object.assign(plugin, { saveData });
+    expect(showSyncProgress).toHaveBeenCalledOnce();
+    plugin.skipIncompatiblePath(second);
+    expect(saveData).not.toHaveBeenCalled();
+    expect(plugin.currentStatus.pendingFiles?.map(file => file.path)).toEqual([first]);
+    await plugin.ignoreSkippedPath(first);
+    expect(saveData).toHaveBeenCalledOnce();
+    expect(plugin.settings.filterRules.at(-1)?.pattern).toBe(`/${first}`);
+    expect(plugin.currentStatus.skippedFiles?.map(file => file.path)).toEqual([second]);
+    expect(await result).toEqual(new Map([[second, "skip"], [first, "ignore"]]));
+  });
+
+  it("keeps the choice pending when saving fails and releases it on cancellation", async () => {
+    const { plugin, signal, result } = pendingPlugin([file("long.md")]);
+    Object.assign(plugin, { saveData: vi.fn(async () => { throw new Error("save failed"); }) });
+    await plugin.ignoreSkippedPath("long.md");
+    expect(plugin.currentStatus.pendingFiles?.map(file => file.path)).toEqual(["long.md"]);
+    expect(plugin.settings.filterRules.some(rule => rule.pattern === "/long.md")).toBe(false);
+    signal.abort();
+    expect(await result).toBeUndefined();
+  });
+
+  it("preserves both exact rules when permanent-ignore buttons are clicked together", async () => {
+    const { plugin, result } = pendingPlugin([file("first.md"), file("second.md")]);
+    Object.assign(plugin, { saveData: vi.fn(async () => undefined) });
+    await Promise.all([plugin.ignoreSkippedPath("first.md"), plugin.ignoreSkippedPath("second.md")]);
+    expect(plugin.settings.filterRules.slice(-2).map(rule => rule.pattern)).toEqual(["/first.md", "/second.md"]);
+    expect(await result).toEqual(new Map([["first.md", "ignore"], ["second.md", "ignore"]]));
+  });
+});
 
 describe("excluded files and scan retry UI", () => {
   it("offers directory selection again when the first chooser was dismissed", async () => {
@@ -274,6 +348,8 @@ describe("excluded files and scan retry UI", () => {
     const modal = surface === "modal" ? new SyncProgressModal(owner as never) : undefined;
     if (modal) modal.onOpen(); else await fixture.view.onOpen();
     const root = modal ? modal.contentEl as unknown as InstanceType<typeof Element> : fixture.root;
+    expect(root.all().some(el => el.text.includes("360AI 云盘暂不支持包含 emoji 的文件名：❗"))).toBe(true);
+    expect(root.all().some(el => el.text.includes("不兼容 Windows"))).toBe(false);
     const actions = () => root.all().filter(el => el.tag === "button" && ["重新检测", "打开此文件"].includes(el.text));
     expect(actions().map(el => el.text)).toEqual(["重新检测", "打开此文件"]);
     expect(actions()[1]!.disabled).toBe(false);
@@ -307,6 +383,26 @@ function harness(hasFile: () => Promise<boolean> = async () => false) {
 async function settle() { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); }
 
 describe("conflict original file actions", () => {
+  it("shows the complete local source path for a divergent rename", async () => {
+    const { owner, view, root } = harness();
+    const sourcePath = "local/" + "原始名称".repeat(12) + ".md";
+    Object.assign(owner.conflicts[0]!, { sourcePath });
+    await view.onOpen();
+    expect(root.all().some(el => el.text.startsWith("本地原路径：") && el.attributes.title === sourcePath)).toBe(true);
+    await view.onClose();
+  });
+
+  it("explains shortened names while retaining the complete original path", async () => {
+    const { owner, view, root } = harness();
+    const originalPath = "notes/" + "很长的名称".repeat(12) + ".md";
+    Object.assign(owner.conflicts[0]!, { originalPath, nameShortened: true,
+      conflictPath: "notes/很长~名称~1234abcd (冲突文件-电脑-20261204-154524).md" });
+    await view.onOpen();
+    expect(root.all().some(el => el.text === "副本名称因长度限制已缩短，原始名称已保留在冲突记录中。")).toBe(true);
+    expect(root.all().some(el => el.attributes.title === originalPath)).toBe(true);
+    await view.onClose();
+  });
+
   it("omits the original action when the local file is absent and preserves the other actions", async () => {
     const { view, root, buttons, owner } = harness();
     await view.onOpen();

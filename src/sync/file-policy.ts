@@ -13,11 +13,12 @@ export class TaskSkippedError extends Error {
 }
 
 export type SkippedFileSource = "local" | "remote" | "both";
-export interface SkippedFile { path: string; reason: string; source: SkippedFileSource; size?: number }
+export interface SkippedFile { path: string; reason: string; source: SkippedFileSource; size?: number; canIgnore?: boolean }
 
 /** A blocked subtree also protects ancestors from recursive deletion/rename. */
 export class ProtectedPaths {
   private paths = new Map<string, SkippedFile>();
+  private protectedKeys = new Set<string>();
   private ancestors = new Set<string>();
   private key(path: string): string { return path.normalize("NFC").toLocaleLowerCase("en-US").replace(/\/+$/, ""); }
   add(path: string, reason: string, source: SkippedFileSource = "local", size?: number): void {
@@ -31,17 +32,29 @@ export class ProtectedPaths {
       const reasons = new Set([existing.reason, reason].filter(Boolean));
       const mergedSize = existing.size ?? validSize;
       this.paths.set(key, { path: existing.path, reason: [...reasons].join("；"), source: mergedSource,
-        ...(mergedSize === undefined ? {} : { size: mergedSize }) });
+        ...(mergedSize === undefined ? {} : { size: mergedSize }), ...(existing.canIgnore ? { canIgnore: true } : {}) });
     } else this.paths.set(key, { path, reason, source,
       ...(validSize === undefined ? {} : { size: validSize }) });
+    this.protect(path);
+  }
+  /** Protect a historical alias without listing it as another skipped object. */
+  protect(path: string): void {
+    const key = this.key(path);
+    if (!key) return;
+    this.protectedKeys.add(key);
     const parts = key.split("/");
     while (parts.length > 1) { parts.pop(); this.ancestors.add(parts.join("/")); }
+  }
+  markCanIgnore(path: string): void {
+    const key = this.key(path);
+    const existing = this.paths.get(key);
+    if (existing) this.paths.set(key, { ...existing, canIgnore: true });
   }
   has(path: string, recursive = false): boolean {
     const key = this.key(path);
     if (recursive && this.ancestors.has(key)) return true;
     const parts = key.split("/");
-    while (parts.length) { if (this.paths.has(parts.join("/"))) return true; parts.pop(); }
+    while (parts.length) { if (this.protectedKeys.has(parts.join("/"))) return true; parts.pop(); }
     return false;
   }
   entries(): SkippedFile[] { return [...this.paths.entries()].filter(([key]) => Boolean(key)).map(([, value]) => value); }

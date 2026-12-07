@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { hostname } from "node:os";
 import type { FileTransferProgress } from "../src/sync/progress.js";
 
 class ElementStub {
@@ -67,6 +68,8 @@ class ControlStub {
   setValue(value: string) { this.value = value; return this; }
   onChange(callback: (value: string) => unknown) { this.change = callback; return this; }
 }
+
+vi.mock("node:os", () => ({ hostname: vi.fn(() => "Test-Mac") }));
 
 const harness = vi.hoisted(() => ({
   platform: { isMobileApp: true, isIosApp: true, isAndroidApp: false },
@@ -822,7 +825,7 @@ describe("login settings and installation lifecycle", () => {
     await vi.advanceTimersByTimeAsync(1499);
     expect(synchronize).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1);
-    expect(synchronize).toHaveBeenCalledExactlyOnceWith(false, expect.any(Function));
+    expect(synchronize).toHaveBeenCalledExactlyOnceWith(false, expect.any(Function), expect.any(Function));
     await plugin.onunload();
   });
 
@@ -1292,6 +1295,169 @@ describe("login settings and installation lifecycle", () => {
     expect(restarted.auth).toEqual(auth);
     expect(restarted.currentStatus.message).toBe("已登录");
     await restarted.onunload();
+  });
+
+  it.each([false, true])("migrates the old Obsidian default once (mobile=%s)", async mobile => {
+    harness.platform.isMobileApp = mobile;
+    harness.persisted = { ...DEFAULT_SETTINGS, mode: "manual", deviceName: "Obsidian", deviceId: "device-abc123" };
+    vi.stubGlobal("require", () => ({ hostname }));
+    const plugin = await loadPlugin();
+    const name = plugin.settings.deviceName;
+    expect(name).toBe(`${mobile ? "移动设备" : "Test-Mac"}-abc123`);
+    expect(harness.persisted).toMatchObject({ deviceName: name, deviceNameSource: "system" });
+    // A later explicit choice of the old default is a user setting and must survive reload.
+    const row = rows.filter(row => row.name === "设备名称").at(-1)!;
+    await row.controls[0]!.change!("Obsidian");
+    expect(harness.persisted).toMatchObject({ deviceName: "Obsidian", deviceNameSource: "user" });
+    await plugin.onunload();
+    const restarted = await loadPlugin();
+    expect(restarted.settings.deviceName).toBe("Obsidian");
+    await restarted.onunload();
+  });
+
+  it.each([
+    [{ name: "我的手机", model: "Pixel" }, "我的手机-abc123"],
+    [{ model: "Pixel 9" }, "Pixel 9-abc123"],
+  ])("uses native mobile device information %j", async (info, expected) => {
+    harness.platform.isMobileApp = true;
+    harness.persisted = { ...DEFAULT_SETTINGS, mode: "manual", deviceName: "Obsidian", deviceId: "device-abc123" };
+    const getInfo = vi.fn(async () => info);
+    vi.stubGlobal("Capacitor", { Plugins: { Device: { getInfo } } });
+    const plugin = await loadPlugin();
+    expect(plugin.settings.deviceName).toBe(expected);
+    expect(getInfo).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(hostname)).not.toHaveBeenCalled();
+    await plugin.onunload();
+    const restarted = await loadPlugin();
+    expect(restarted.settings.deviceName).toBe(expected);
+    expect(getInfo).toHaveBeenCalledTimes(1);
+    await restarted.onunload();
+  });
+
+  it("falls back to the mobile platform if the native name is unavailable", async () => {
+    harness.platform.isMobileApp = true;
+    harness.persisted = { ...DEFAULT_SETTINGS, mode: "manual", deviceName: "", deviceId: "device-abc123" };
+    vi.stubGlobal("navigator", { userAgent: "Mozilla/5.0 (Linux; Android 15)", onLine: true });
+    vi.stubGlobal("Capacitor", { Plugins: { Device: { getInfo: async () => { throw new Error("unavailable"); } } } });
+    const plugin = await loadPlugin();
+    expect(plugin.settings.deviceName).toBe("Android-abc123");
+    expect(vi.mocked(hostname)).not.toHaveBeenCalled();
+    await plugin.onunload();
+  });
+
+  it.each([false, true])("persists a distinct default device name across reloads (mobile=%s)", async mobile => {
+    harness.platform.isMobileApp = mobile;
+    const loadNode = vi.fn(() => ({ hostname }));
+    vi.stubGlobal("require", loadNode);
+    harness.persisted = { ...DEFAULT_SETTINGS, mode: "manual", deviceName: "", deviceId: "device-abc123" };
+    const plugin = await loadPlugin();
+    const expected = `${mobile ? "移动设备" : "Test-Mac"}-abc123`;
+    expect(plugin.settings.deviceName).toBe(expected);
+    expect(harness.persisted).toMatchObject({ deviceName: expected });
+    expect(vi.mocked(hostname)).toHaveBeenCalledTimes(mobile ? 0 : 1);
+    await plugin.onunload();
+    const restarted = await loadPlugin();
+    expect(restarted.settings.deviceName).toBe(expected);
+    expect(vi.mocked(hostname)).toHaveBeenCalledTimes(mobile ? 0 : 1);
+    expect(loadNode).toHaveBeenCalledTimes(mobile ? 0 : 1);
+    if (!mobile) expect(loadNode).toHaveBeenCalledWith("os");
+    await restarted.onunload();
+  });
+
+  it("falls back to a stable desktop name when the system hostname is unavailable", async () => {
+    harness.platform.isMobileApp = false;
+    harness.persisted = { ...DEFAULT_SETTINGS, mode: "manual", deviceId: "device-abc123", deviceName: undefined };
+    vi.stubGlobal("require", () => ({ hostname }));
+    vi.mocked(hostname).mockImplementationOnce(() => { throw new Error("unavailable"); });
+    const plugin = await loadPlugin();
+    expect(plugin.settings.deviceName).toBe("桌面设备-abc123");
+    expect(harness.persisted).toMatchObject({ deviceName: "桌面设备-abc123" });
+    await plugin.onunload();
+  });
+
+  it.each(["Obsidian", "我的平板"])("preserves an existing device name %s and saves a user edit", async deviceName => {
+    harness.persisted = { ...DEFAULT_SETTINGS, mode: "manual", deviceName, deviceNameSource: "user" };
+    const plugin = await loadPlugin();
+    expect(plugin.settings.deviceName).toBe(deviceName);
+    expect(vi.mocked(hostname)).not.toHaveBeenCalled();
+    const row = rows.filter(row => row.name === "设备名称").at(-1)!;
+    await row.controls[0]!.change!("  我的新设备  ");
+    expect(harness.persisted).toMatchObject({ deviceName: "我的新设备" });
+    await plugin.onunload();
+    const restarted = await loadPlugin();
+    expect(restarted.settings.deviceName).toBe("我的新设备");
+    await restarted.onunload();
+  });
+
+  it.each([false, true])("keeps the device name input mounted during consecutive edits (mobile=%s)", async mobile => {
+    harness.platform.isMobileApp = mobile;
+    const plugin = await loadPlugin();
+    const tab = tabs.at(-1)!;
+    const row = rows.filter(row => row.name === "设备名称").at(-1)!;
+    const control = row.controls[0]!;
+    const empty = vi.spyOn(tab.containerEl, "empty");
+    for (const value of ["", "M", "My", "My ", "My M", "My Mac", "我的 Mac"]) {
+      control.inputEl.value = value;
+      await control.change!(value);
+      expect(empty).not.toHaveBeenCalled();
+      expect(tab.containerEl.all()).toContain(row.settingEl);
+      expect(control.inputEl.value).toBe(value);
+      if (value.trim()) expect(harness.persisted).toMatchObject({ deviceName: value.trim() });
+    }
+    await plugin.onunload();
+    const restarted = await loadPlugin();
+    expect(restarted.settings.deviceName).toBe("我的 Mac");
+    expect(rows.filter(row => row.name === "设备名称").at(-1)!.controls[0]!.value).toBe("我的 Mac");
+    await restarted.onunload();
+  });
+
+  it.each([
+    ["名".repeat(16), "最多 15 个字符"],
+    ...[...'/\\:*?"<>|', "\n", "\t"].map(character => [`电脑${character}`, "不能包含"]),
+    ["电脑😀", "360AI 云盘"],
+    ["CON", "保留设备名"],
+    ["电脑.", "不能以空格或句点结尾"],
+    ["", "不能为空"],
+  ])("shows an inline error for %j without saving or replacing the input", async (invalid, message) => {
+    harness.persisted = { ...DEFAULT_SETTINGS, mode: "manual", deviceName: "我的电脑" };
+    const plugin = await loadPlugin();
+    const tab = tabs.at(-1)!;
+    const row = rows.filter(row => row.name === "设备名称").at(-1)!;
+    const control = row.controls[0]!;
+    const empty = vi.spyOn(tab.containerEl, "empty");
+    control.inputEl.value = invalid!;
+    await control.change!(invalid!);
+    expect(row.descEl.textContent).toContain(message);
+    expect(control.inputEl.getAttribute("aria-invalid")).toBe("true");
+    expect(control.inputEl.value).toBe(invalid);
+    expect(plugin.settings.deviceName).toBe("我的电脑");
+    expect(harness.persisted).toMatchObject({ deviceName: "我的电脑" });
+    expect(empty).not.toHaveBeenCalled();
+    expect(tab.containerEl.all()).toContain(row.settingEl);
+
+    const corrected = "名".repeat(15);
+    await control.change!(corrected);
+    expect(row.descEl.textContent).toContain("用于区分多台设备");
+    expect(control.inputEl.getAttribute("aria-invalid")).toBe("false");
+    expect(harness.persisted).toMatchObject({ deviceName: corrected });
+    expect(empty).not.toHaveBeenCalled();
+    await plugin.onunload();
+    const restarted = await loadPlugin();
+    expect(restarted.settings.deviceName).toBe(corrected);
+    await restarted.onunload();
+  });
+
+  it("warns about an existing overlong name without silently changing it", async () => {
+    const deviceName = "旧".repeat(16);
+    harness.persisted = { ...DEFAULT_SETTINGS, mode: "manual", deviceName, deviceNameSource: "user" };
+    const plugin = await loadPlugin();
+    const row = rows.filter(row => row.name === "设备名称").at(-1)!;
+    expect(row.controls[0]!.value).toBe(deviceName);
+    expect(row.descEl.textContent).toContain("最多 15 个字符");
+    expect(row.controls[0]!.inputEl.getAttribute("aria-invalid")).toBe("true");
+    expect(plugin.settings.deviceName).toBe(deviceName);
+    expect(harness.persisted).toMatchObject({ deviceName });
+    await plugin.onunload();
   });
 
   it("requires login again after settings are manually removed", async () => {

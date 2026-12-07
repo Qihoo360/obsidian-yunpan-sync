@@ -87,6 +87,7 @@ const ui = vi.hoisted(() => {
 });
 
 vi.mock("obsidian", () => ({
+  Platform: { isMobileApp: false, isIosApp: false, isAndroidApp: false, isDesktopApp: true },
   Notice: class {}, setIcon() {},
   Modal: class {
     modalEl = new ui.Element();

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { buildConflictPath, explainIgnoredPath, normalizeRemoteRoot, normalizeVaultPath, remoteToVaultPath, shouldIgnorePath,
-  validateWindowsPathSegment, WindowsPathError } from "../src/domain/paths.js";
+import { buildConflictPath, explainIgnoredPath, normalizeFilterPath, normalizeRemoteRoot, normalizeVaultPath, remoteToFilterPath, remoteToVaultPath, shouldIgnorePath,
+  validateWindowsPathSegment, WindowsPathError, mayIncludeDescendant, compilePathFilter } from "../src/domain/paths.js";
 import { planThreeWay } from "../src/domain/planner.js";
 import { createOpenApiSign } from "../src/net/signing.js";
 import { assertStoreUrl } from "../src/net/store-url.js";
@@ -55,6 +55,19 @@ describe("sync domain contracts", () => {
     expect(shouldIgnorePath("Public/readme.md", { filterRules: rules })).toBe(false);
   });
 
+  it.each([true, false])("only traverses excluded parents that may contain an included case variant (caseSensitive=%s)", caseSensitive => {
+    const filter = compilePathFilter({ filterRules: [
+      { id: "exclude", enabled: true, action: "exclude", pattern: "Private", caseSensitive: false },
+      { id: "include", enabled: true, action: "include", pattern: "private/keep/**", caseSensitive },
+    ] });
+    expect(shouldIgnorePath("Private/KEEP/note.md", filter)).toBe(caseSensitive);
+    expect(mayIncludeDescendant("Private", filter)).toBe(!caseSensitive);
+    expect(mayIncludeDescendant("Private/KEEP", filter)).toBe(!caseSensitive);
+    expect(mayIncludeDescendant("Private/drop", filter)).toBe(false);
+    expect(mayIncludeDescendant(".obsidian", filter)).toBe(false);
+    expect(mayIncludeDescendant("Private/.yunpan-sync-test.part", filter)).toBe(false);
+  });
+
   it("normalizes a bound remote root", () => {
     expect(normalizeRemoteRoot("Obsidian\\Work")).toBe("/Obsidian/Work/");
     expect(() => normalizeRemoteRoot("../../escape")).toThrow();
@@ -97,7 +110,7 @@ describe("sync domain contracts", () => {
 
   it.each(["😀", "🇨🇳", "1️⃣"])("rejects emoji filename sequences: %s", (emoji) => {
     expect(() => normalizeVaultPath(`notes/${emoji}.md`)).toThrowError(
-      expect.objectContaining({ issue: "emoji", characters: [emoji] }),
+      expect.objectContaining({ issue: "emoji", message: "360AI 云盘暂不支持包含 emoji 的文件名", characters: [emoji] }),
     );
   });
 
@@ -111,6 +124,21 @@ describe("sync domain contracts", () => {
     expect(remoteToVaultPath("/Obsidian/AA/", "/obsidian/aa/Notes.md")).toBe("Notes.md");
   });
 
+  it("keeps folder dots in the stem and uses collision sequences within the segment limit", () => {
+    const at = new Date(2026, 11, 4, 23, 13);
+    const folder = buildConflictPath("笔记.v1", "电脑", at, 0, "directory");
+    expect(folder).toMatch(/^笔记\.v1 \(冲突文件夹-电脑-20261204-231300\)$/);
+    const path = "子目录/" + "长".repeat(84) + ".md";
+    const first = buildConflictPath(path, "我的电脑", at, 0);
+    const second = buildConflictPath(path, "我的电脑", at, 1);
+    expect(first).not.toBe(second);
+    expect(second).toMatch(/-1\)\.md$/);
+    for (const candidate of [first, second]) {
+      expect(() => normalizeVaultPath(candidate)).not.toThrow();
+      expect(candidate.split("/").at(-1)!.length).toBeLessThanOrEqual(255);
+    }
+  });
+
   it("plans all primary three-way outcomes", () => {
     const same = { hash: "a", size: 1, mtime: 1, kind: "file" as const };
     const changed = { hash: "b", size: 1, mtime: 2, kind: "file" as const };
@@ -118,21 +146,30 @@ describe("sync domain contracts", () => {
     expect(planThreeWay(undefined, undefined, same).action).toBe("download");
     expect(planThreeWay(same, changed, same).action).toBe("upload");
     expect(planThreeWay(same, same, changed).action).toBe("download");
-    expect(planThreeWay(same, changed, changed).action).toBe("conflict");
+    expect(planThreeWay(same, changed, changed).action).toBe("none");
     expect(planThreeWay(same, undefined, same).action).toBe("delete-remote");
     expect(planThreeWay(same, same, undefined).action).toBe("delete-local");
   });
 
   it("creates stable unique conflict names", () => {
-    expect(buildConflictPath("docs/a.md", "Mac", new Date("2026-10-20T01:02:03Z"), 0))
-      .toBe("docs/a (conflict-Mac-20261020-010203).md");
-    expect(buildConflictPath("docs/a.md", "Mac", new Date("2026-10-20T01:02:03Z"), 2))
-      .toBe("docs/a (conflict-Mac-20261020-010203-2).md");
+    const at = new Date("2026-10-20T01:02:03Z");
+    const localStamp = `${at.getFullYear()}${String(at.getMonth() + 1).padStart(2, "0")}${String(at.getDate()).padStart(2, "0")}-${String(at.getHours()).padStart(2, "0")}${String(at.getMinutes()).padStart(2, "0")}${String(at.getSeconds()).padStart(2, "0")}`;
+    expect(buildConflictPath("docs/a.md", "Mac", at, 0))
+      .toBe(`docs/a (冲突文件-Mac-${localStamp}).md`);
+    expect(buildConflictPath("docs/a.md", "Mac", at, 2))
+      .toBe(`docs/a (冲突文件-Mac-${localStamp}-2).md`);
   });
 
   it("matches PHP-style OpenAPI signing", () => {
     expect(createOpenApiSign({ method: "Incr.getBgsp", qid: "12", access_token: "a b" }, "secret"))
       .toBe("88e05fb396dd2ba73c714c38e1a67a52");
+  });
+
+  it("normalizes invalid remote names for exact filter matching without local validation", () => {
+    const longName = "文".repeat(86) + ".md";
+    expect(normalizeFilterPath(`/folder/${longName}`)).toBe(`folder/${longName}`);
+    expect(remoteToFilterPath("/Obsidian/", `/Obsidian/${longName}`)).toBe(longName);
+    expect(remoteToFilterPath("/Obsidian/", `/obsidian/${longName}`)).toBe(longName);
   });
 
   it("accepts only approved HTTPS Store endpoints", () => {

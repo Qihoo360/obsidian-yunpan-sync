@@ -28,6 +28,7 @@ const { elements, notices, modals, Element } = vi.hoisted(() => {
 });
 
 vi.mock("obsidian", () => ({
+  Platform: { isMobileApp: false, isIosApp: false, isAndroidApp: false, isDesktopApp: true },
   Notice: class { constructor(message: string) { notices.push(message); } },
   Modal: class {
     modalEl = new Element();

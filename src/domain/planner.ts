@@ -56,10 +56,15 @@ export function planThreeWay(
       : { action: "conflict", reason: "Remote deletion conflicts with a local modification" };
   }
 
+  if (local && remote && local.kind !== remote.kind) {
+    return { action: "conflict", reason: "Local and remote object types differ" };
+  }
+
   const localChanged = !snapshotsEqual(base, local);
   const remoteChanged = !snapshotsEqual(base, remote);
   if (!localChanged && !remoteChanged) return { action: "none", reason: "Path is unchanged" };
   if (localChanged && !remoteChanged) return { action: "upload", reason: "Only local changed" };
   if (!localChanged && remoteChanged) return { action: "download", reason: "Only remote changed" };
+  if (snapshotsEqual(local, remote)) return { action: "none", reason: "Both sides changed to the same content" };
   return { action: "conflict", reason: "Both sides changed" };
 }

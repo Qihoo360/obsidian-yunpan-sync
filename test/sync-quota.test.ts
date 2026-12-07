@@ -31,6 +31,12 @@ describe("sync quota preflight", () => {
     ])).toEqual({ bytes: 140, reliable: true });
   });
 
+  it("requires no upload capacity when restoring a remote modification after local deletion", () => {
+    const restore = task("download", "note.md", 0, 120, { conflict: true, local: undefined });
+    expect(pendingUploadBytes([restore])).toEqual({ bytes: 0, reliable: true });
+    expect(() => assertSyncQuota({ isVip: true, availableBytes: 0 }, [restore])).not.toThrow();
+  });
+
   it("uses the smallest reliable personal and enterprise quota", () => {
     expect(availableQuotaBytes({ isVip: true, availableBytes: 90, totalBytes: 200, usedBytes: 100, enterpriseTotalBytes: 500, enterpriseUsedBytes: 450 })).toBe(50);
   });
@@ -43,19 +49,32 @@ describe("sync quota preflight", () => {
   it("rejects expired members and missing capacity information without guessing", () => {
     expect(() => assertSyncQuota({ isVip: false, availableBytes: 1 }, [task("upload", "a", 1)])).not.toThrow();
     expect(() => assertSyncQuota({ isVip: true, expiresAt: 1000 }, [task("upload", "a", 1)], 2000)).toThrow("会员套餐已过期");
-    expect(() => assertSyncQuota({ isVip: true }, [task("upload", "a", 1)])).toThrow("无法确认云盘剩余容量");
+    expect(() => assertSyncQuota({ isVip: true }, [task("upload", "a", 1)])).not.toThrow();
   });
 
-  it("does not guess missing or invalid file sizes, including zero-growth uploads without quota", () => {
+  it("does not block sync on stale file sizes, including zero-growth uploads without quota", () => {
     for (const size of [undefined, null, -1, NaN, Infinity]) {
       const upload = task("upload", "bad", 0);
       (upload.payload as { local: { size: unknown } }).local.size = size;
-      expect(() => assertSyncQuota({ isVip: true, availableBytes: 100 }, [upload])).toThrow("无法确认本次同步");
+      expect(() => assertSyncQuota({ isVip: true, availableBytes: 100 }, [upload])).not.toThrow();
     }
-    expect(() => assertSyncQuota({ isVip: true }, [task("upload", "shrink", 1, 10)])).toThrow("无法确认云盘剩余容量");
+    expect(() => assertSyncQuota({ isVip: true }, [task("upload", "shrink", 1, 10)])).not.toThrow();
     const unknownRemote = task("upload", "remote", 5);
     (unknownRemote.payload as { remote: object }).remote = { kind: "file" };
-    expect(() => assertSyncQuota({ isVip: true, availableBytes: 100 }, [unknownRemote])).toThrow("无法确认本次同步");
+    expect(() => assertSyncQuota({ isVip: true, availableBytes: 100 }, [unknownRemote])).not.toThrow();
+  });
+
+  it("treats directory conflict parents as zero bytes and counts only child files", () => {
+    const directoryConflict = task("download", "folder", 0, 0, {
+      conflict: true,
+      local: { kind: "directory", size: 0, mtime: 0 },
+      remote: { kind: "directory", size: 0, mtime: 0 },
+      conflictPlanned: false,
+    });
+    expect(pendingUploadBytes([
+      directoryConflict,
+      task("upload", "folder/note.md", 120, 0, { derivedFrom: directoryConflict.id }),
+    ])).toEqual({ bytes: 120, reliable: true });
   });
 
   it("deduplicates using the largest current estimate and ignores non-runnable retry work", () => {

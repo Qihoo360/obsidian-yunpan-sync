@@ -45,7 +45,10 @@ export class SyncPreflightError extends Error {
 
 function snapshotSize(value: unknown): number | undefined {
   const snapshot = value as { size?: unknown; kind?: string } | undefined;
-  if (snapshot?.kind === "directory") return undefined;
+  // Directories do not consume cloud quota themselves; their child file
+  // tasks carry the actual bytes. Treating a directory as unknown blocks an
+  // otherwise valid directory conflict before its children can sync.
+  if (snapshot?.kind === "directory") return 0;
   const size = snapshot?.size;
   return typeof size === "number" && Number.isFinite(size) && size >= 0 ? size : undefined;
 }
@@ -59,8 +62,8 @@ function uploadCandidate(task: SyncTask, now: number, tasks: readonly SyncTask[]
   const parentId = (task.payload as { derivedFrom?: string }).derivedFrom;
   const parent = parentId ? tasks.find(t => t.id === parentId) : undefined;
   if (parent && !runnable(parent, now)) return false;
-  const payload = task.payload as { conflict?: boolean; conflictPlanned?: boolean };
-  return task.kind === "upload" || ((task.kind === "download" || task.kind === "local-rename") && payload.conflict === true && !payload.conflictPlanned);
+  const payload = task.payload as { local?: unknown; conflict?: boolean; conflictPlanned?: boolean };
+  return task.kind === "upload" || ((task.kind === "download" || task.kind === "local-rename") && payload.conflict === true && Boolean(payload.local) && !payload.conflictPlanned);
 }
 
 /** Estimate only the cloud capacity growth caused by pending upload work. */
@@ -96,13 +99,14 @@ export function assertSyncQuota(quota: SyncQuota, tasks: readonly SyncTask[], no
     throw new SyncPreflightError("membership", "您的会员套餐已过期，暂时无法同步。请前往官网续费后重试。");
   }
   const upload = pendingUploadBytes(tasks, now);
-  if (!upload.reliable) {
-    throw new SyncPreflightError("unknown", "无法确认本次同步的容量变化，请刷新账户信息后重试。");
-  }
+  // The task queue can contain a short-lived stale snapshot while Obsidian
+  // is refreshing its cache. The engine re-reads live file sizes before this
+  // check. If an old task still has an unknown size, do not turn that
+  // internal state into a user action. The server remains the final source of
+  // truth for quota and will return a capacity error when necessary.
+  if (!upload.reliable) return;
   const remaining = availableQuotaBytes(quota);
-  if (remaining === undefined && tasks.some(task => uploadCandidate(task, now, tasks))) {
-    throw new SyncPreflightError("unknown", "无法确认云盘剩余容量，请刷新账户信息后重试。");
-  }
+  if (remaining === undefined) return;
   if (remaining !== undefined && upload.bytes > remaining) {
     throw new SyncPreflightError("capacity",
       `套餐容量不足，剩余 ${formatBytes(remaining)}，本次同步预计新增占用 ${formatBytes(upload.bytes)}。请前往官网扩容后重试。`,

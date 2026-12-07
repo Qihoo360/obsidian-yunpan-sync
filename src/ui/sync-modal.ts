@@ -26,6 +26,10 @@ export interface SyncModalOwner {
   openVaultPath(path: string): Promise<void>;
   removeFailedTask(id: string): Promise<void>;
   ignoreTask(id: string): Promise<void>;
+  skipIncompatiblePath(path: string): void;
+  cancelIncompatibleFiles(): void;
+  retrySkippedPath(path: string): Promise<void>;
+  ignoreSkippedPath(path: string): Promise<void>;
   resolveSyncRestriction?(): Promise<void>;
 }
 
@@ -45,6 +49,7 @@ export class SyncProgressModal extends Modal {
   private transitioning = false;
   private readonly transferList = new TransferList();
   private readonly skippedList = new SkippedFilesList();
+  private readonly pendingFilesList = new SkippedFilesList();
   private iconName?: string;
   private failurePage = 0;
   private scanPage = 0;
@@ -101,7 +106,7 @@ export class SyncProgressModal extends Modal {
     this.headingTitleEl.setText(completed ? status.message : failed ? "同步失败" : stopped ? "同步已停止" : status.message);
     const iconName = completed ? "circle-check" : failed ? "circle-alert" : stopped ? "circle-stop" : "refresh-cw";
     if (this.iconName !== iconName) { setIcon(this.iconEl, iconName); this.iconName = iconName; }
-    this.iconEl.toggleClass("is-spinning", status.phase !== "idle" && !completed && !failed && !stopped && !cleared);
+    this.iconEl.toggleClass("is-spinning", status.phase !== "idle" && status.phase !== "confirmation" && !completed && !failed && !stopped && !cleared);
     this.iconEl.toggleClass("is-success", completed);
     this.iconEl.toggleClass("is-error", failed);
     const scrollTop = this.bodyEl.scrollTop;
@@ -130,7 +135,15 @@ export class SyncProgressModal extends Modal {
       body.createDiv({ text: this.owner.currentStatus.message, cls: "yunpan-sync-modal-message" });
       return;
     }
-    this.skippedList.render(body, this.owner.currentStatus.skippedFiles, this.query, () => this.render());
+    this.pendingFilesList.render(body, this.owner.currentStatus.pendingFiles, "", () => this.render(), {
+      skip: path => this.owner.skipIncompatiblePath(path),
+      ignore: path => void this.owner.ignoreSkippedPath(path),
+      cancel: () => this.owner.cancelIncompatibleFiles(),
+    }, true);
+    this.skippedList.render(body, this.owner.currentStatus.skippedFiles, this.query, () => this.render(), {
+      retry: path => void this.owner.retrySkippedPath(path),
+      ignore: path => void this.owner.ignoreSkippedPath(path),
+    });
     if (unchanged) {
       body.createDiv({ text: "本地与云端内容一致，无需同步", cls: "yunpan-sync-modal-message is-unchanged" });
       return;
@@ -307,10 +320,13 @@ export class SyncTaskPreviewModal extends Modal {
         const checkbox = row.createEl("input", { type: "checkbox" });
         checkbox.checked = this.selected.has(task.id);
         checkbox.addEventListener("change", () => { checkbox.checked ? this.selected.add(task.id) : this.selected.delete(task.id); render(); });
-        const conflict = Boolean((task.payload as { conflict?: boolean }).conflict);
+        const payload = task.payload as { conflict?: boolean; remoteDeleted?: boolean; local?: unknown };
+        const conflict = Boolean(payload.conflict);
         const destination = (task.payload as { destination?: unknown }).destination;
         const remotePath = task.kind === "local-rename" && typeof destination === "string" ? destination : task.path;
-        row.createSpan({ text: conflict ? "保留冲突副本" : taskOperationLabel(task.kind), cls: "yunpan-sync-task-action" });
+        const operation = !conflict ? taskOperationLabel(task.kind) : !payload.local ? "获取云端版本"
+          : payload.remoteDeleted ? "保留本地副本并上传" : "保留本地副本并获取云端版本";
+        row.createSpan({ text: operation, cls: "yunpan-sync-task-action" });
         const remoteFullPath = `${this.remoteRoot.replace(/\/$/, "")}/${remotePath}`;
         row.createSpan({ text: formatDisplayPath(task.path), cls: "yunpan-sync-task-path", attr: pathDisplayAttributes(task.path) });
         row.createSpan({ text: formatDisplayPath(remoteFullPath), cls: "yunpan-sync-task-remote", attr: pathDisplayAttributes(remoteFullPath) });

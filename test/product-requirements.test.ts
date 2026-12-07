@@ -27,7 +27,12 @@ describe("product requirement helpers", () => {
       detail: "文件名包含 Windows 不支持的字符：: <",
     });
     expect(classifySyncError(new WindowsPathError("emoji", "😀.md", "文件名不能包含 emoji 表情符号", ["😀"])))
-      .toMatchObject({ detail: "文件名不能包含 emoji：😀" });
+      .toMatchObject({ category: "cloud-path", title: "文件名不兼容 360AI 云盘", detail: "360AI 云盘暂不支持包含 emoji 的文件名：😀" });
+  });
+
+  it("explains automatic disk reconciliation for a legacy cache error", () => {
+    expect(classifySyncError(new Error("检测到 Obsidian 文件缓存与磁盘状态不一致，请重启 Obsidian 后重试。")))
+      .toMatchObject({ title: "本地文件列表已变化", detail: "插件会在下次同步时自动重新读取磁盘上的文件，无需删除文件或清理任务。" });
   });
 
   it("explains an occupied local rename destination as a file-use conflict", () => {
@@ -95,7 +100,7 @@ describe("product requirement helpers", () => {
     expect(source).toContain('setButtonText("编辑规则")');
     expect(source).toContain('setButtonText("前往体验")');
     expect(source).not.toContain('setButtonText("前往下载")');
-    expect(source).not.toContain('setName("设备名称")');
+    expect(source).toContain('setName("设备名称")');
     expect(modalSource).toContain('createEl("h2", { text: "过滤规则" })');
     expect(modalSource).toContain('setTooltip("区分大小写")');
     expect(modalSource).toContain('setTooltip("上移")');
