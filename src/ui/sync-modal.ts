@@ -54,7 +54,7 @@ export class SyncProgressModal extends Modal {
   private failurePage = 0;
   private scanPage = 0;
   private query = "";
-  private searchTimer?: ReturnType<typeof setTimeout>;
+  private searchTimer?: number;
 
   constructor(private readonly owner: SyncModalOwner) { super(owner.app); }
 
@@ -68,8 +68,8 @@ export class SyncProgressModal extends Modal {
     const search = this.contentEl.createEl("input", { type: "search", cls: "yunpan-sync-progress-search", placeholder: "按传输路径搜索...",
       attr: { "aria-label": "搜索传输文件" } });
     search.addEventListener("input", () => {
-      if (this.searchTimer) clearTimeout(this.searchTimer);
-      this.searchTimer = setTimeout(() => { this.query = search.value.trim().toLowerCase(); this.transferList.resetPages(); this.render(); }, 150);
+      if (this.searchTimer) window.clearTimeout(this.searchTimer);
+      this.searchTimer = window.setTimeout(() => { this.query = search.value.trim().toLowerCase(); this.transferList.resetPages(); this.render(); }, 150);
     });
     this.bodyEl = this.contentEl.createDiv({ cls: "yunpan-sync-modal-body" });
     this.summaryEl = this.bodyEl.createDiv();
@@ -119,7 +119,7 @@ export class SyncProgressModal extends Modal {
   closeForTransition(): void { this.transitioning = true; this.close(); }
 
   onClose(): void {
-    if (this.searchTimer) clearTimeout(this.searchTimer);
+    if (this.searchTimer) window.clearTimeout(this.searchTimer);
     if (!this.transitioning) this.owner.hideSyncProgress(this);
   }
 
@@ -255,7 +255,7 @@ export class SyncTaskPreviewModal extends Modal {
   private selected = new Set<string>();
   private resolve?: (selected: ReadonlySet<string> | undefined) => void;
   private page = 0;
-  private searchTimer?: ReturnType<typeof setTimeout>;
+  private searchTimer?: number;
 
   constructor(owner: SyncModalOwner, private readonly tasks: readonly SyncTask[], private readonly remoteRoot: string,
     private readonly initial = false) {
@@ -267,7 +267,7 @@ export class SyncTaskPreviewModal extends Modal {
     return new Promise((resolve) => { this.resolve = resolve; this.open(); });
   }
 
-  private countdownTimer?: ReturnType<typeof setInterval>;
+  private countdownTimer?: number;
   cancel(): void { this.finish(undefined); }
 
   onOpen(): void {
@@ -333,12 +333,12 @@ export class SyncTaskPreviewModal extends Modal {
       }
     };
     search.addEventListener("input", () => {
-      if (this.searchTimer) clearTimeout(this.searchTimer);
-      this.searchTimer = setTimeout(() => { this.page = 0; render(); }, 150);
+      if (this.searchTimer) window.clearTimeout(this.searchTimer);
+      this.searchTimer = window.setTimeout(() => { this.page = 0; render(); }, 150);
     });
     continueButton.addEventListener("click", () => this.finish(new Set(this.selected)));
     render();
-    if (this.initial) this.countdownTimer = setInterval(() => {
+    if (this.initial) this.countdownTimer = window.setInterval(() => {
       remaining = Math.max(0, remaining! - 1);
       updateContinueButton();
       if (remaining === 0) {
@@ -350,8 +350,8 @@ export class SyncTaskPreviewModal extends Modal {
   }
 
   onClose(): void {
-    if (this.searchTimer) clearTimeout(this.searchTimer);
-    if (this.countdownTimer) { clearInterval(this.countdownTimer); this.countdownTimer = undefined; }
+    if (this.searchTimer) window.clearTimeout(this.searchTimer);
+    if (this.countdownTimer) { window.clearInterval(this.countdownTimer); this.countdownTimer = undefined; }
     if (this.resolve) this.finish(undefined);
   }
 

@@ -1,6 +1,6 @@
 import { vi } from "vitest";
 
-export const Platform = { isMobileApp: false, isIosApp: false, isAndroidApp: false, isDesktopApp: true };
+export const Platform = { isMobileApp: false, isIosApp: false, isAndroidApp: false, isDesktopApp: true, isTablet: false };
 
 export const requestUrl = vi.fn();
 

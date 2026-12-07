@@ -123,7 +123,7 @@ export class SyncEngine {
   private conflictPaths = new Set<string>();
   private work = new WorkScheduler(() => this.throwIfCancelled());
   private compiledFilter?: PathFilterOptions;
-  private progressTimer?: ReturnType<typeof setTimeout>;
+  private progressTimer?: number;
   private lastProgressReport = 0;
   private lastTransferReport = 0;
   private diagnostic?: SyncDiagnostics;
@@ -2098,10 +2098,10 @@ export class SyncEngine {
 
   private publishTransfers(immediate = false): void {
     if (!immediate && Date.now() - this.lastTransferReport < 200) {
-      this.progressTimer ??= setTimeout(() => { this.progressTimer = undefined; this.publishTransfers(true); }, 200);
+      this.progressTimer ??= window.setTimeout(() => { this.progressTimer = undefined; this.publishTransfers(true); }, 200);
       return;
     }
-    if (this.progressTimer) { clearTimeout(this.progressTimer); this.progressTimer = undefined; }
+    if (this.progressTimer) { window.clearTimeout(this.progressTimer); this.progressTimer = undefined; }
     this.lastTransferReport = Date.now();
     this.reportTransfers(this.transfers.snapshot());
   }

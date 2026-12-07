@@ -142,7 +142,7 @@ export class TaskRunner {
       if (next === undefined) break;
       this.options.onRetryWait?.(next);
       while (this.now() < next && !this.shouldCancel() && !this.stopped) {
-        await new Promise(resolve => setTimeout(resolve, Math.min(100, Math.max(1, next - this.now()))));
+        await new Promise(resolve => window.setTimeout(resolve, Math.min(100, Math.max(1, next - this.now()))));
       }
     }
     return processed - (this.skipped - skippedBefore);

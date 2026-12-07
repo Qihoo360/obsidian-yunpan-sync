@@ -1,3 +1,5 @@
+import { Platform } from "obsidian";
+
 /** Read only capabilities already supplied by the host; no native permissions are requested. */
 export async function systemDeviceName(mobile: boolean): Promise<string | undefined> {
   if (!mobile) {
@@ -17,9 +19,7 @@ export async function systemDeviceName(mobile: boolean): Promise<string | undefi
     const name = info?.name?.trim() || info?.model?.trim();
     if (name) return name;
   } catch { /* Some hosts do not expose their native Device plugin. */ }
-  const agent = typeof navigator === "undefined" ? "" : navigator.userAgent;
-  if (/Android/i.test(agent)) return "Android";
-  if (/iPad/i.test(agent)) return "iPad";
-  if (/iPhone/i.test(agent)) return "iPhone";
+  if (Platform.isAndroidApp) return "Android";
+  if (Platform.isIosApp) return Platform.isTablet ? "iPad" : "iPhone";
   return undefined;
 }

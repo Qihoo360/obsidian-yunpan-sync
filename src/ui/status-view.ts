@@ -58,7 +58,7 @@ export class YunpanStatusView extends ItemView {
   private historyEl?: HTMLElement;
   private searchEl?: HTMLInputElement;
   private query = "";
-  private searchTimer?: ReturnType<typeof setTimeout>;
+  private searchTimer?: number;
 
   private paged<T>(container: HTMLElement, key: string, items: readonly T[]): readonly T[] {
     const page = pageItems(items, this.pages.get(key) ?? 0);
@@ -84,7 +84,7 @@ export class YunpanStatusView extends ItemView {
   }
 
   async onClose(): Promise<void> {
-    if (this.searchTimer) clearTimeout(this.searchTimer);
+    if (this.searchTimer) window.clearTimeout(this.searchTimer);
     this.closed = true;
     this.renderVersion++;
     this.stopWatchingFiles();
@@ -107,8 +107,8 @@ export class YunpanStatusView extends ItemView {
       this.searchEl = this.contentEl.createEl("input", { type: "search", cls: "yunpan-sync-progress-search", placeholder: "按传输路径搜索...",
         attr: { "aria-label": "搜索传输文件" } });
       this.searchEl.addEventListener("input", () => {
-        if (this.searchTimer) clearTimeout(this.searchTimer);
-        this.searchTimer = setTimeout(() => {
+        if (this.searchTimer) window.clearTimeout(this.searchTimer);
+        this.searchTimer = window.setTimeout(() => {
           this.query = this.searchEl!.value.trim().toLowerCase(); this.transferList.resetPages(); this.render();
         }, 150);
       });

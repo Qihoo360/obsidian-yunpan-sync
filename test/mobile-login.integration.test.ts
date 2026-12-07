@@ -1193,7 +1193,7 @@ describe("login settings and installation lifecycle", () => {
     { mobile: false, mode: "scheduled", loggedIn: true },
     { mobile: true, mode: "scheduled", loggedIn: true },
   ])("groups settings with external headings (mobile=$mobile, mode=$mode, loggedIn=$loggedIn)", async ({ mobile, mode, loggedIn }) => {
-    vi.stubGlobal("window", { open: harness.open, setInterval: vi.fn(() => 1), clearInterval: vi.fn() });
+    vi.stubGlobal("window", { open: harness.open, setInterval: vi.fn(() => 1), clearInterval: vi.fn(), setTimeout, clearTimeout });
     harness.platform.isMobileApp = mobile;
     harness.persisted = { ...DEFAULT_SETTINGS, mode };
     if (loggedIn) harness.secrets.set(AUTH_SECRET_ID, JSON.stringify(storedAuth()));
@@ -1303,7 +1303,7 @@ describe("login settings and installation lifecycle", () => {
     vi.stubGlobal("require", () => ({ hostname }));
     const plugin = await loadPlugin();
     const name = plugin.settings.deviceName;
-    expect(name).toBe(`${mobile ? "移动设备" : "Test-Mac"}-abc123`);
+    expect(name).toBe(`${mobile ? "iPhone" : "Test-Mac"}-abc123`);
     expect(harness.persisted).toMatchObject({ deviceName: name, deviceNameSource: "system" });
     // A later explicit choice of the old default is a user setting and must survive reload.
     const row = rows.filter(row => row.name === "设备名称").at(-1)!;
@@ -1337,7 +1337,8 @@ describe("login settings and installation lifecycle", () => {
   it("falls back to the mobile platform if the native name is unavailable", async () => {
     harness.platform.isMobileApp = true;
     harness.persisted = { ...DEFAULT_SETTINGS, mode: "manual", deviceName: "", deviceId: "device-abc123" };
-    vi.stubGlobal("navigator", { userAgent: "Mozilla/5.0 (Linux; Android 15)", onLine: true });
+    harness.platform.isIosApp = false;
+    harness.platform.isAndroidApp = true;
     vi.stubGlobal("Capacitor", { Plugins: { Device: { getInfo: async () => { throw new Error("unavailable"); } } } });
     const plugin = await loadPlugin();
     expect(plugin.settings.deviceName).toBe("Android-abc123");
@@ -1347,6 +1348,8 @@ describe("login settings and installation lifecycle", () => {
 
   it.each([false, true])("persists a distinct default device name across reloads (mobile=%s)", async mobile => {
     harness.platform.isMobileApp = mobile;
+    harness.platform.isIosApp = false;
+    harness.platform.isAndroidApp = false;
     const loadNode = vi.fn(() => ({ hostname }));
     vi.stubGlobal("require", loadNode);
     harness.persisted = { ...DEFAULT_SETTINGS, mode: "manual", deviceName: "", deviceId: "device-abc123" };

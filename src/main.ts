@@ -96,13 +96,13 @@ export default class YunpanSyncPlugin extends Plugin {
   private lastRestrictionWarning?: string;
   private expiredAuthQid?: string;
   private readonly lifecycle = new PluginLifecycleTimers();
-  private mobileLoginWaiter?: { resolve: (auth: CloudAuth) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> };
+  private mobileLoginWaiter?: { resolve: (auth: CloudAuth) => void; reject: (error: Error) => void; timer: number };
   private mobileCallbackState?: string;
   private mobileAuthorizationUrl?: string;
   private loginAttempt?: AbortController;
   private loginGeneration = 0;
   private unloading = false;
-  private uiTimer?: ReturnType<typeof setTimeout>;
+  private uiTimer?: number;
   private lastUiRender = 0;
   private readonly dismissedInitialConfirmations = new WeakSet<SyncEngine>();
   private taskPreview?: SyncTaskPreviewModal;
@@ -212,7 +212,7 @@ export default class YunpanSyncPlugin extends Plugin {
     this.unloading = true;
     this.directoryModal?.close();
     this.taskPreview?.cancel();
-    if (this.uiTimer) { clearTimeout(this.uiTimer); this.uiTimer = undefined; }
+    if (this.uiTimer) { window.clearTimeout(this.uiTimer); this.uiTimer = undefined; }
     this.settingTab?.hide();
     this.endLoginAttempt();
     this.lifecycle.dispose();
@@ -286,7 +286,7 @@ export default class YunpanSyncPlugin extends Plugin {
     this.mobileCallbackState = undefined;
     this.secrets?.clearPendingOAuth();
     if (this.mobileLoginWaiter) {
-      clearTimeout(this.mobileLoginWaiter.timer);
+      window.clearTimeout(this.mobileLoginWaiter.timer);
       this.mobileLoginWaiter.reject(loginCancelledError());
       this.mobileLoginWaiter = undefined;
     }
@@ -328,7 +328,7 @@ export default class YunpanSyncPlugin extends Plugin {
         this.mobileAuthorizationUrl = authorizationUrl;
         // No await or browser call here: the trusted link click opens its href.
         const authorization = new Promise<CloudAuth>((resolve, reject) => {
-          const timer = setTimeout(() => {
+          const timer = window.setTimeout(() => {
             if (!current() || this.mobileLoginWaiter?.timer !== timer) return;
             this.mobileLoginWaiter = undefined;
             this.secrets.clearPendingOAuth();
@@ -348,7 +348,7 @@ export default class YunpanSyncPlugin extends Plugin {
         this.secrets.setPendingOAuth(preparedDesktop.pending);
         this.mobileAuthorizationUrl = preparedDesktop.authorizationUrl;
         const authorization = new Promise<CloudAuth>((resolve, reject) => {
-          const timer = setTimeout(() => {
+          const timer = window.setTimeout(() => {
             if (!current() || this.mobileLoginWaiter?.timer !== timer) return;
             this.mobileLoginWaiter = undefined;
             this.secrets.clearPendingOAuth();
@@ -396,7 +396,7 @@ export default class YunpanSyncPlugin extends Plugin {
         this.loginAttempt = undefined;
         this.mobileAuthorizationUrl = undefined;
         this.secrets.clearPendingOAuth();
-        if (this.mobileLoginWaiter) clearTimeout(this.mobileLoginWaiter.timer);
+        if (this.mobileLoginWaiter) window.clearTimeout(this.mobileLoginWaiter.timer);
         this.mobileLoginWaiter = undefined;
         this.settingTab?.renderLogin();
         try { await this.persistence?.save(); }
@@ -461,7 +461,7 @@ export default class YunpanSyncPlugin extends Plugin {
       if (!current()) return;
       if (waiter) {
         if (this.mobileLoginWaiter !== waiter) return;
-        clearTimeout(waiter.timer);
+        window.clearTimeout(waiter.timer);
         this.mobileLoginWaiter = undefined;
         waiter.resolve(auth);
       } else {
@@ -480,7 +480,7 @@ export default class YunpanSyncPlugin extends Plugin {
       const failure = error instanceof Error ? error : new Error(String(error));
       if (waiter) {
         if (this.mobileLoginWaiter !== waiter) return;
-        clearTimeout(waiter.timer);
+        window.clearTimeout(waiter.timer);
         this.mobileLoginWaiter = undefined;
         waiter.reject(failure);
       } else {
@@ -1272,10 +1272,10 @@ export default class YunpanSyncPlugin extends Plugin {
     if (this.unloading) return;
     const remaining = 200 - (Date.now() - this.lastUiRender);
     if (!immediate && remaining > 0) {
-      this.uiTimer ??= setTimeout(() => { this.uiTimer = undefined; this.scheduleUi(true); }, remaining);
+      this.uiTimer ??= window.setTimeout(() => { this.uiTimer = undefined; this.scheduleUi(true); }, remaining);
       return;
     }
-    if (this.uiTimer) { clearTimeout(this.uiTimer); this.uiTimer = undefined; }
+    if (this.uiTimer) { window.clearTimeout(this.uiTimer); this.uiTimer = undefined; }
     this.lastUiRender = Date.now();
     this.renderStatus();
     this.settingTab?.renderStatus();
@@ -1351,7 +1351,7 @@ class YunpanSyncSettingTab extends PluginSettingTab {
   private cancelLoginButton?: ButtonComponent;
   private visible = false;
   private navigationPending = false;
-  private navigationRefresh?: ReturnType<typeof setTimeout>;
+  private navigationRefresh?: number;
   get isVisible(): boolean { return this.visible; }
   constructor(app: App, private readonly owner: YunpanSyncPlugin) { super(app, owner); }
 
@@ -1518,7 +1518,7 @@ class YunpanSyncSettingTab extends PluginSettingTab {
   hide(): void {
     this.visible = false;
     this.navigationPending = false;
-    clearTimeout(this.navigationRefresh);
+    window.clearTimeout(this.navigationRefresh);
     this.navigationRefresh = undefined;
     this.stopDismiss?.();
     this.stopDismiss = undefined;
@@ -1687,7 +1687,7 @@ class YunpanSyncSettingTab extends PluginSettingTab {
       }
       // A new task runs after native link navigation, rather than during the
       // event's microtask checkpoint. Never synthesize another click.
-      this.navigationRefresh = setTimeout(() => {
+      this.navigationRefresh = window.setTimeout(() => {
         this.navigationRefresh = undefined;
         this.navigationPending = false;
         this.refresh();

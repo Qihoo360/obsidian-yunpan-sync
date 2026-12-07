@@ -16,7 +16,7 @@ export class RequestScheduler {
   async wait(check: () => void = () => undefined): Promise<void> {
     while (Date.now() < this.cooldownUntil) {
       check();
-      await new Promise(resolve => setTimeout(resolve, Math.min(100, this.cooldownUntil - Date.now())));
+      await new Promise(resolve => window.setTimeout(resolve, Math.min(100, this.cooldownUntil - Date.now())));
     }
     check();
   }
@@ -38,7 +38,7 @@ export class RequestScheduler {
     try {
       while (Date.now() < this.nextStart) {
         check();
-        await new Promise(resolve => setTimeout(resolve, Math.min(100, this.nextStart - Date.now())));
+        await new Promise(resolve => window.setTimeout(resolve, Math.min(100, this.nextStart - Date.now())));
       }
       await this.wait(check);
       this.nextStart = Date.now() + this.interval;

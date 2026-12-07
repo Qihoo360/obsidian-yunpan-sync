@@ -20,7 +20,7 @@ export class WorkScheduler {
     const elapsed = performance.now() - this.started - this.waitingMs;
     if (!force && ++this.count < 100 && elapsed < 8) return;
     this.longestBatchMs = Math.max(this.longestBatchMs, elapsed);
-    await new Promise<void>(resolve => setTimeout(resolve, 0));
+    await new Promise<void>(resolve => window.setTimeout(resolve, 0));
     this.started = performance.now();
     this.count = 0;
     this.waitingMs = 0;

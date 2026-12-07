@@ -88,12 +88,12 @@ export class MobileOAuth {
 
   private async step<T>(stage: string, operation: () => PromiseLike<T>): Promise<T> {
     this.reportProgress?.(`正在${stage}`);
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    let timer: number | undefined;
     const timeout = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error(`${stage}超时，请检查 Obsidian 的网络权限后重试`)), REQUEST_TIMEOUT_MS);
+      timer = window.setTimeout(() => reject(new Error(`${stage}超时，请检查 Obsidian 的网络权限后重试`)), REQUEST_TIMEOUT_MS);
     });
     try { return await withLoginCancellation(() => Promise.race([operation(), timeout]), this.signal); }
-    finally { clearTimeout(timer); }
+    finally { window.clearTimeout(timer); }
   }
 
   private async request(stage: string, options: RequestUrlParam): Promise<Record<string, unknown>> {
