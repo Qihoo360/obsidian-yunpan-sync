@@ -427,12 +427,15 @@ describe("task runner", () => {
     const SQL = await initSqlJs({ locateFile: () => "node_modules/sql.js/dist/sql-wasm.wasm" });
     const db = new SyncDatabase(new SQL.Database());
     db.enqueue({ id: "old-recycle", kind: "recycle", path: "empty", nid: "dir",
-      payload: { remote: { kind: "directory", nid: "dir", size: 0, mtime: 0 } }, nextRunAt: 0 });
+      payload: { remote: { kind: "directory", nid: "dir", size: 0, mtime: 0 },
+        recycledAtRemoteVersion: 1, recycledAtNodeVersion: 1 }, nextRunAt: 0 });
     db.completeTask("old-recycle");
     db.upsertRemoteNode({ nid: "dir", pid: "root", path: "/Obsidian/aa/empty", name: "empty",
       isDir: true, version: 1, size: 0, mtime: 0 });
 
-    expect(db.requeueStaleCompletedRecycleTasks(new Map([["empty", "dir"]]), new Set<string>())).toBe(1);
+    expect(db.requeueStaleCompletedRecycleTasks(
+      new Map([["empty", { nid: "dir", version: 1 }]]), new Set<string>(), 1,
+    )).toBe(1);
     expect(db.listPendingTasks().map((task) => [task.id, task.state])).toEqual([["old-recycle", "queued"]]);
   });
 
@@ -440,18 +443,106 @@ describe("task runner", () => {
     const SQL = await initSqlJs({ locateFile: () => "node_modules/sql.js/dist/sql-wasm.wasm" });
     const db = new SyncDatabase(new SQL.Database());
     db.enqueue({ id: "replaced", kind: "recycle", path: "replaced", nid: "old-dir",
-      payload: { remote: { kind: "directory", nid: "old-dir", size: 0, mtime: 0 } }, nextRunAt: 0 });
+      payload: { remote: { kind: "directory", nid: "old-dir", size: 0, mtime: 0 },
+        recycledAtRemoteVersion: 1, recycledAtNodeVersion: 1 }, nextRunAt: 0 });
     db.completeTask("replaced");
     db.enqueue({ id: "restored", kind: "recycle", path: "restored", nid: "same-dir",
-      payload: { remote: { kind: "directory", nid: "same-dir", size: 0, mtime: 0 } }, nextRunAt: 0 });
+      payload: { remote: { kind: "directory", nid: "same-dir", size: 0, mtime: 0 },
+        recycledAtRemoteVersion: 1, recycledAtNodeVersion: 1 }, nextRunAt: 0 });
     db.completeTask("restored");
 
     const restored = db.requeueStaleCompletedRecycleTasks(
-      new Map([["replaced", "new-dir"], ["restored", "same-dir"]]), new Set(["restored"]),
+      new Map([["replaced", { nid: "new-dir", version: 2 }], ["restored", { nid: "same-dir", version: 2 }]]),
+      new Set(["restored"]), 2,
     );
 
     expect(restored).toBe(0);
     expect(db.listPendingTasks()).toEqual([]);
+  });
+
+  it.each([
+    { name: "unchanged node and account", node: 3, recordedNode: 3, account: 10, expected: 1 },
+    { name: "newer node after restore", node: 4, recordedNode: 3, account: 11, expected: 0 },
+    { name: "account-only change", node: 3, recordedNode: 3, account: 11, expected: 1 },
+    { name: "missing node version, unchanged account", node: undefined, recordedNode: undefined, account: 10, expected: 1 },
+    { name: "missing node version, newer account", node: undefined, recordedNode: undefined, account: 11, expected: 0 },
+    { name: "normalized zero node versions, newer account", node: 0, recordedNode: 0, account: 11, expected: 0 },
+    { name: "current node version missing, newer account", node: 0, recordedNode: 3, account: 11, expected: 0 },
+    { name: "recorded node version missing, newer account", node: 4, recordedNode: 0, account: 11, expected: 0 },
+  ])("handles completed recycle versions: $name", async ({ node, recordedNode, account, expected }) => {
+    const SQL = await initSqlJs({ locateFile: () => "node_modules/sql.js/dist/sql-wasm.wasm" });
+    const raw = new SQL.Database(); const db = new SyncDatabase(raw);
+    const remote = { kind: "file" as const, nid: "file", hash: "old", size: 3, mtime: 1 };
+    db.enqueue({ id: "deleted", kind: "recycle", path: "note.md", nid: "file", payload: {
+      remote, recycledAtRemoteVersion: 10, recycledAtNodeVersion: recordedNode,
+    } });
+    db.completeTask("deleted");
+
+    expect(db.requeueStaleCompletedRecycleTasks(
+      new Map([["note.md", { nid: "file", version: node }]]), new Set(), account,
+    )).toBe(expected);
+    expect(db.listPendingTasks()).toHaveLength(expected);
+    expect(raw.exec("SELECT id FROM tasks")[0]?.values ?? []).toHaveLength(expected);
+    expect(db.getBase("note.md")).toEqual(expected ? remote : undefined);
+    db.close();
+  });
+
+  it.each(["absent", "replacement", "local", "legacy"])("retires completed recycle history for %s", async reason => {
+    const SQL = await initSqlJs({ locateFile: () => "node_modules/sql.js/dist/sql-wasm.wasm" });
+    const raw = new SQL.Database(); const db = new SyncDatabase(raw);
+    db.enqueue({ id: "deleted", kind: "recycle", path: "note.md", nid: "file", payload: {
+      remote: { kind: "file", nid: "file", size: 3, mtime: 1 },
+      ...(reason === "legacy" ? {} : { recycledAtRemoteVersion: 10, recycledAtNodeVersion: 3 }),
+    } });
+    db.completeTask("deleted");
+    const current = reason === "absent" ? [] : [["note.md", { nid: reason === "replacement" ? "new" : "file", version: 3 }] as const];
+
+    expect(db.requeueStaleCompletedRecycleTasks(new Map(current), new Set(reason === "local" ? ["note.md"] : []), 10)).toBe(0);
+    expect(raw.exec("SELECT id FROM tasks")).toEqual([]);
+    expect(db.getBase("note.md")).toBeUndefined();
+    db.close();
+  });
+
+  it("removes only done recycle tasks and preserves recovery data for other tasks", async () => {
+    const SQL = await initSqlJs({ locateFile: () => "node_modules/sql.js/dist/sql-wasm.wasm" });
+    const raw = new SQL.Database(); const db = new SyncDatabase(raw);
+    const session = { tid: "tid", endpoint: "store", ticket: "ticket", fileHash: "hash" };
+    for (const [i, kind] of ["recycle", "upload", "download", "mkdir", "move", "rename", "local-rename"].entries()) {
+      db.enqueue({ id: `done-${i}`, kind: kind as import("../src/storage/database.js").TaskKind, path: `${i}.md`, payload: {} });
+      db.completeTask(`done-${i}`);
+      db.saveTransferSession(`done-${i}`, session);
+      expect(db.removeCompletedRecycleTask(`done-${i}`)).toBe(i === 0);
+      expect(db.getTransferSession(`done-${i}`)).toEqual(i === 0 ? undefined : session);
+    }
+    for (const state of ["queued", "running", "retry", "failed"]) {
+      db.enqueue({ id: state, kind: "recycle", path: state, payload: {} });
+      raw.run("UPDATE tasks SET state=$state WHERE id=$id", { $state: state, $id: state });
+      db.saveTransferSession(state, session);
+      expect(db.removeCompletedRecycleTask(state)).toBe(false);
+      expect(db.getTransferSession(state)).toEqual(session);
+    }
+    expect(raw.exec("SELECT id FROM tasks")[0]?.values).toHaveLength(10);
+    db.close();
+  });
+
+  it("records delete-time index versions while preserving the recycle payload", async () => {
+    const SQL = await initSqlJs({ locateFile: () => "node_modules/sql.js/dist/sql-wasm.wasm" });
+    const db = new SyncDatabase(new SQL.Database());
+    db.setCursor({ accountKey: "account", remoteVersion: 10, snapshotComplete: true });
+    db.upsertRemoteNode({ nid: "file", pid: "root", path: "/Obsidian/aa/note.md", name: "note.md",
+      isDir: false, version: 3, hash: "h", size: 1, mtime: 1 });
+    const payload = { remote: { kind: "file", nid: "file", hash: "h", size: 1, mtime: 1 },
+      base: { kind: "file", nid: "file", hash: "h", size: 1, mtime: 1 }, custom: "preserved" };
+    db.enqueue({ id: "deleted", kind: "recycle", path: "note.md", nid: "file", payload });
+    const api = { call: vi.fn().mockResolvedValue({}) };
+    const engine = new SyncEngine({} as never, db, api, {} as never, {} as never,
+      () => ({ ...DEFAULT_SETTINGS, remoteRoot: "/Obsidian/aa/" }), "account", () => undefined);
+
+    await recycleExecutor(engine)({ id: "deleted", kind: "recycle", path: "note.md", nid: "file",
+      payload, state: "queued", attempt: 0, nextRunAt: 0 });
+
+    expect(db.nextRunnableTask()?.payload).toEqual({ ...payload, recycledAtRemoteVersion: 10, recycledAtNodeVersion: 3 });
+    db.close();
   });
 
   it("clears a directory baseline tree after a successful recycle", async () => {

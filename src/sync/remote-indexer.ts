@@ -158,6 +158,23 @@ function nodeVersion(node: RawNode): number {
   return finiteNumber(node.version ?? node.ver ?? node.nv);
 }
 
+function directoryListingSignature(
+  nodes: readonly RemoteNode[],
+  failures: readonly { path: string; nid?: string }[],
+  rootExists: boolean,
+): string {
+  const entries = nodes.map(node => ({
+    nid: node.nid, pid: node.pid, path: node.path, isDir: node.isDir, version: node.version,
+    hash: node.hash ?? null, size: node.size, mtime: node.mtime,
+  })).sort((left, right) => {
+    const byPath = left.path.localeCompare(right.path);
+    return byPath || left.nid.localeCompare(right.nid);
+  });
+  const failed = failures.map(failure => ({ path: failure.path, nid: failure.nid ?? null }))
+    .sort((left, right) => left.path.localeCompare(right.path) || String(left.nid).localeCompare(String(right.nid)));
+  return JSON.stringify({ rootExists, entries, failed });
+}
+
 async function applyNodeChanges(initial: Map<string, RawNode>, changes: RawNode[], work: WorkScheduler): Promise<Map<string, RawNode>> {
   const nodes = new Map(initial);
   for (const node of changes) {
@@ -297,8 +314,9 @@ export class RemoteIndexer {
   private async rebuildDirectory(initialVersion?: string): Promise<void> {
     const root = normalizeRemoteRoot(this.options.remoteRoot!);
     let version = initialVersion ?? await this.directoryVersion();
-    // Offset pagination needs a stable version. Never publish a mixed snapshot
-    // that could mistake an item moving between pages for a deletion.
+    let previousListingSignature: string | undefined;
+    // Offset pagination needs a stable account version or two identical scoped
+    // listings, so account changes elsewhere do not starve this binding.
     for (let attempt = 0; attempt < 3; attempt++) {
       this.failures.length = 0;
       this.fetched = 0;
@@ -385,7 +403,18 @@ export class RemoteIndexer {
         }
       }
       const latestVersion = await this.directoryVersion();
-      if (latestVersion !== version) { version = latestVersion; continue; }
+      if (latestVersion !== version) {
+        const signature = directoryListingSignature(nodes, this.failures, rootExists);
+        if (signature !== previousListingSignature) {
+          previousListingSignature = signature;
+          version = latestVersion;
+          continue;
+        }
+        // The account changed while reading, but the bound directory is
+        // identical in two consecutive scans. Treat the scoped listing as stable
+        // even while the account version advances.
+        version = latestVersion;
+      }
       if (this.failures.length) {
         const ids = new Set(nodes.map(node => node.nid));
         const blocked = new Set(this.failures.map(failure => failure.nid).filter((nid): nid is string => Boolean(nid)));

@@ -387,6 +387,7 @@ export default class YunpanSyncPlugin extends Plugin {
       this.settingTab?.refresh();
       this.scheduleInitialSync();
       new Notice("360AI 云盘登录成功");
+      await this.refreshAccountProfile(false);
     } catch (error) {
       if (!current()) return;
       this.updateStatus({ phase: "error", message: messageOf(error), queued: 0, failed: 0, lastError: messageOf(error) });
@@ -474,6 +475,7 @@ export default class YunpanSyncPlugin extends Plugin {
         new Notice("360AI 云盘登录成功");
         this.settingTab?.refresh();
         this.scheduleInitialSync();
+        await this.refreshAccountProfile(false);
       }
     } catch (error) {
       if (!current()) return;

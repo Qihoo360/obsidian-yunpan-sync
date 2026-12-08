@@ -1,5 +1,13 @@
 # 发布说明与检查 / Release notes and checklist
 
+## 1.0.16 — 已知问题修复 / Known issue fixes
+
+- 修复回收站还原后，历史完成的删除任务再次误删文件的问题；删除后的索引延迟仍保留保护逻辑。
+- 修复绑定目录被账号其他目录变化触发重复全量重扫的问题；绑定目录快照稳定后直接发布索引。
+- 修复首次登录成功后只显示“已登录”，账户详情、会员状态和存储空间需要重新进入设置页才显示的问题。
+
+验证：登录相关定向测试 145 项通过；TypeScript 检查、生产构建和公开内容检查通过。发布附件为 main.js、manifest.json、styles.css、LICENSE 和 THIRD_PARTY_NOTICES.md。本版未新增 Desktop、Android、iOS 真机验收记录。
+
 ## 1.0.12
 
 本次改动不会收集用户数据。

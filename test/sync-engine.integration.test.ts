@@ -1011,6 +1011,69 @@ describe("complete in-memory two-way synchronization", () => {
     expect(vault.text("download.md")).toBeUndefined();
   });
 
+  it.each([
+    { directory: false, idleRounds: 0 }, { directory: true, idleRounds: 0 },
+    { directory: false, idleRounds: 3 }, { directory: true, idleRounds: 3 },
+  ])("downloads a recycle-bin restore with the original nid (directory=$directory, idleRounds=$idleRounds)", async ({ directory, idleRounds }) => {
+    const { vault, cloud, engine, db } = await harness();
+    const root = directory ? "folder" : "note.md";
+    const file = directory ? "folder/nested/note.md" : root;
+    if (directory) { vault.mkdir(root); vault.mkdir("folder/nested"); }
+    vault.putFile(file, "restored content");
+    await synchronize(engine);
+    const originals = [...cloud.entries.values()].filter(entry => entry.path === `/Obsidian/${root}` || entry.path.startsWith(`/Obsidian/${root}/`));
+    const nid = cloud.entries.get(`/Obsidian/${file}`)!.nid;
+    vault.delete(root);
+    await synchronize(engine);
+    expect(cloud.entries.has(`/Obsidian/${root}`)).toBe(false);
+    expect(db.getBase(root)).toBeUndefined(); expect(db.getBase(file)).toBeUndefined();
+    const recycleCalls = cloud.calls.filter(method => method === "File.syncRecycle").length;
+    expect(recycleCalls).toBe(1);
+    for (let i = 0; i < idleRounds; i++) await synchronize(engine);
+    // Recycle-bin restores retain identities but advance the restored nodes' versions.
+    for (const entry of originals) cloud.entries.set(entry.path, { ...entry, version: ++cloud.version });
+
+    await synchronize(engine);
+    await synchronize(engine);
+
+    expect(vault.text(file)).toBe("restored content");
+    expect(db.getBase(file)?.nid).toBe(nid);
+    expect(cloud.calls.filter(method => method === "File.syncRecycle")).toHaveLength(recycleCalls);
+    expect(cloud.paths()).toEqual(vault.paths()); expect(db.listPendingTasks()).toEqual([]);
+    db.close();
+  });
+
+  it.each([false, true])("protects delayed delete indexes across several rounds and then accepts a restore (unrelated changes=%s)", async unrelatedChanges => {
+    const { vault, cloud, engine, db } = await harness();
+    vault.putFile("note.md", "base"); await synchronize(engine);
+    const original = cloud.entries.get("/Obsidian/note.md")!;
+    const call = cloud.api.call;
+    let recycles = 0;
+    const api = vi.spyOn(cloud.api, "call").mockImplementation(async (method, input) => {
+      // Model successful recycle requests whose deletions are still absent from list responses.
+      if (method === "File.syncRecycle") { recycles++; return {}; }
+      return call(method, input);
+    });
+    const download = vi.spyOn(cloud.downloader, "download");
+    vault.delete("note.md");
+    for (let round = 0; round < 4; round++) {
+      if (unrelatedChanges) await cloud.putFile("/Elsewhere/upload.md", `other-${round}`);
+      await synchronize(engine);
+      expect(vault.text("note.md")).toBeUndefined(); expect(db.getBase("note.md")).toBeUndefined();
+      expect(recycles).toBe(round + 1);
+    }
+    expect(download).not.toHaveBeenCalled();
+    cloud.entries.set(original.path, { ...original, version: ++cloud.version });
+
+    await synchronize(engine);
+    await synchronize(engine);
+
+    expect(vault.text("note.md")).toBe("base"); expect(recycles).toBe(4);
+    expect(download).toHaveBeenCalledTimes(1);
+    expect(db.listPendingTasks()).toEqual([]);
+    api.mockRestore(); download.mockRestore(); db.close();
+  });
+
   it("synchronizes moves and remote renames", async () => {
     const { vault, cloud, engine } = await harness();
     vault.putFile("old.md", "contents");
@@ -1248,6 +1311,31 @@ describe("complete in-memory two-way synchronization", () => {
     expect(cloud.listPaths.slice(before)).toEqual(["/Obsidian/", "/Obsidian/notes/"]);
     expect(cloud.calls.some(method => method.startsWith("Incr."))).toBe(false);
     expect(db.getDiagnostics()).toMatchObject({ remoteNodes: 101, matchedNodes: 101 });
+  });
+
+  it("continues a local upload while unrelated directories change during every scoped list request", async () => {
+    const { vault, cloud, engine, db } = await harness();
+    vault.putFile("upload.md", "local upload");
+    const call = cloud.api.call; let lists = 0;
+    const api = vi.spyOn(cloud.api, "call").mockImplementation(async (method, input) => {
+      if (method === "File.getList") await cloud.putFile("/Elsewhere/changing.md", `change-${++lists}`);
+      return call(method, input);
+    });
+    let listsAtUpload = 0;
+    const upload = cloud.uploader.upload;
+    const uploader = vi.spyOn(cloud.uploader, "upload").mockImplementation(async input => {
+      listsAtUpload = lists;
+      return upload(input);
+    });
+
+    await synchronize(engine);
+
+    expect(listsAtUpload).toBe(2);
+    expect(cloud.listPaths).toEqual(["/Obsidian/", "/Obsidian/"]);
+    expect(cloud.text("/Obsidian/upload.md")).toBe("local upload");
+    expect(db.getCursor("42:vault")).toMatchObject({ gsp: "exists:3", remoteVersion: 3, snapshotComplete: true });
+    expect(db.getBase("upload.md")?.nid).toBeDefined(); expect(db.listPendingTasks()).toEqual([]);
+    api.mockRestore(); uploader.mockRestore(); db.close();
   });
 
   it("preserves local files and baseline when an existing bound root disappears", async () => {

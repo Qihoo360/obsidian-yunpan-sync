@@ -763,12 +763,22 @@ export class SyncDatabase {
       { $id: id, $error: message ?? null });
   }
 
+  removeCompletedRecycleTask(id: string): boolean {
+    return this.transaction(() => {
+      this.db.run("DELETE FROM tasks WHERE id=$id AND kind='recycle' AND state='done'", { $id: id });
+      if (this.db.getRowsModified() !== 1) return false;
+      this.clearTransfer(id);
+      return true;
+    });
+  }
+
   requeueStaleCompletedRecycleTasks(
-    remoteNidsByPath: ReadonlyMap<string, string>,
+    remoteByPath: ReadonlyMap<string, { nid: string; version?: number }>,
     localPaths: ReadonlySet<string>,
+    currentRemoteVersion?: number,
   ): number {
-    const remote = new Map([...remoteNidsByPath].map(([path, nid]) => [
-      normalizeVaultPath(path).toLocaleLowerCase("en-US"), nid,
+    const remote = new Map([...remoteByPath].map(([path, node]) => [
+      normalizeVaultPath(path).toLocaleLowerCase("en-US"), node,
     ]));
     const local = new Set([...localPaths].map((path) => normalizeVaultPath(path).toLocaleLowerCase("en-US")));
     const query = this.db.exec("SELECT * FROM tasks WHERE kind='recycle' AND state='done' ORDER BY rowid")[0];
@@ -777,22 +787,60 @@ export class SyncDatabase {
       const row = Object.fromEntries(query.columns.map((column, index) => [column, values[index]]));
       return this.taskFromRow(row);
     });
-    let restored = 0;
+    let requeued = 0;
     this.transaction(() => {
       for (const task of tasks) {
         let key: string;
         try { key = normalizeVaultPath(task.path).toLocaleLowerCase("en-US"); }
-        catch { continue; } // Historical completed records cannot block a new scan.
-        if (!task.nid || remote.get(key) !== task.nid || local.has(key)) continue;
-        const payload = task.payload as { remote?: SyncSnapshot; base?: SyncSnapshot };
+        catch { this.removeCompletedRecycleTask(task.id); continue; }
+        const current = remote.get(key);
+        const payload = task.payload as {
+          remote?: SyncSnapshot; base?: SyncSnapshot;
+          recycledAtRemoteVersion?: number; recycledAtNodeVersion?: number;
+        };
+        const recordedRemoteVersion = payload.recycledAtRemoteVersion;
+        const recordedNodeVersion = payload.recycledAtNodeVersion;
+        const hasRecordedVersion = Number.isFinite(recordedRemoteVersion) ||
+          (Number.isFinite(recordedNodeVersion) && recordedNodeVersion! > 0);
+
+        // A completed task from before this fix cannot distinguish a delayed index
+        // from a later recycle-bin restore. Retire it once so it cannot delete a
+        // restored object forever.
+        if (!hasRecordedVersion) { this.removeCompletedRecycleTask(task.id); continue; }
+        if (!task.nid || !current || current.nid !== task.nid || local.has(key)) {
+          this.removeCompletedRecycleTask(task.id);
+          continue;
+        }
+
+        const currentNodeVersion = current.version;
+        // Missing/invalid node versions are normalized to zero by the indexer.
+        const hasNodeVersions = Number.isFinite(recordedNodeVersion) && recordedNodeVersion! > 0 &&
+          Number.isFinite(currentNodeVersion) && currentNodeVersion! > 0;
+        const nodeChanged = hasNodeVersions && currentNodeVersion! > recordedNodeVersion!;
+        const remoteChanged = Number.isFinite(recordedRemoteVersion) && Number.isFinite(currentRemoteVersion) &&
+          (currentRemoteVersion as number) > (recordedRemoteVersion as number);
+        // Prefer the node version: account-level changes elsewhere must not make a
+        // stale delete look like a restore. Fall back to the account version only
+        // when either side lacks a usable node version.
+        const wasRestored = hasNodeVersions
+          ? nodeChanged
+          : remoteChanged;
+        if (wasRestored) {
+          this.removeCompletedRecycleTask(task.id);
+          continue;
+        }
+
         const snapshot = payload.remote ?? payload.base;
-        if (snapshot?.kind !== "file" && snapshot?.kind !== "directory") continue;
+        if (snapshot?.kind !== "file" && snapshot?.kind !== "directory") {
+          this.removeCompletedRecycleTask(task.id);
+          continue;
+        }
         this.putBase(task.path, snapshot);
         this.db.run("UPDATE tasks SET state='queued',next_run_at=0,last_error=NULL WHERE id=$id", { $id: task.id });
-        restored++;
+        requeued++;
       }
     });
-    return restored;
+    return requeued;
   }
 
   failTask(id: string, error: string, retryAt?: number): void {

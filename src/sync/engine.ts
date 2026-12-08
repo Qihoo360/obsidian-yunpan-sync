@@ -1132,12 +1132,22 @@ export class SyncEngine {
       const path = (task.payload as LocalRenamePayload).conflictPath;
       return path ? [pathKey(path)] : [];
     }));
-    this.database.requeueStaleCompletedRecycleTasks(
-      new Map([...remote].map(([key, entry]) => [key, entry.snapshot.nid ?? ""])),
+    const currentCursor = this.database.getCursor(this.accountKey);
+    const requeuedRecycles = this.database.requeueStaleCompletedRecycleTasks(
+      new Map([...remote].map(([key, entry]) => [key, { nid: entry.snapshot.nid ?? "", version: entry.snapshot.version }])),
       new Set(local.keys()),
+      currentCursor?.remoteVersion,
     );
     for (const task of this.pendingPlanTasks()) {
-      if (task.kind === "recycle" && !remote.has(pathKey(task.path))) this.discardAfterPreflight.add(task.id);
+      if (task.kind !== "recycle") continue;
+      const key = pathKey(task.path);
+      if (!remote.has(key)) this.discardAfterPreflight.add(task.id);
+      // Requeueing restores the deleted baseline after this round's map was
+      // loaded. Keep both views aligned so stale nodes cannot also be downloaded.
+      if (requeuedRecycles && !base.has(key)) {
+        const snapshot = this.database.getBase(task.path);
+        if (snapshot) base.set(key, { path: task.path, snapshot });
+      }
     }
     const deferredBaseKeys = await this.projectStructuralTasks(local, remote, base);
     for (const key of await this.planRemoteRenames(local, remote, base)) deferredBaseKeys.add(key);
@@ -1808,6 +1818,12 @@ export class SyncEngine {
       if (task.nid && this.database.getRemoteNode(task.nid)) throw error;
       
     }
+    const currentCursor = this.database.getCursor(this.accountKey);
+    this.database.updateTaskPayload(task.id, {
+      ...payload,
+      recycledAtRemoteVersion: currentCursor?.remoteVersion,
+      recycledAtNodeVersion: indexedNode?.version,
+    });
     if (kind === "directory") this.database.deleteBaseTree(task.path);
     else this.database.deleteBase(task.path);
   }

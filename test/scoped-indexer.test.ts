@@ -150,13 +150,115 @@ describe("bound-directory cloud index", () => {
     db.close();
   });
 
-  it("keeps the old snapshot if no stable version can be read", async () => {
+  it("keeps the old snapshot if the bound directory keeps changing", async () => {
     const { db, call, indexer } = await harness(1);
     await indexer.update(); const cursor = db.getCursor("account");
-    const original = call.getMockImplementation()!; let version = 0;
-    call.mockImplementation(async (method, input) => method === "User.getVersion" ? { ver: String(++version) } : original(method, input));
+    const original = call.getMockImplementation()!; let version = 0; let scan = 0;
+    call.mockImplementation(async (method, input) => {
+      if (method === "User.getVersion") return { ver: String(++version) };
+      const response = await original(method, input);
+      if (method === "File.getList") {
+        scan += 1;
+        (response as { data?: { node_list?: Array<{ name?: string }> } }).data?.node_list?.forEach(node => {
+          node.name = `/Bound/changed-${scan}.md`;
+        });
+      }
+      return response;
+    });
     await expect(indexer.update()).rejects.toThrow("云端文件仍在变化");
     expect(db.getCursor("account")).toEqual(cursor); expect(db.getRemoteNodes()).toHaveLength(1);
+    db.close();
+  });
+
+  it("publishes a stable bound listing when only the account version keeps changing", async () => {
+    const { db, call, indexer } = await harness(1);
+    await indexer.update(); call.mockClear();
+    const original = call.getMockImplementation()!; let version = 0;
+    call.mockImplementation(async (method, input) => {
+      if (method === "User.getVersion") return { ver: String(++version) };
+      return original(method, input);
+    });
+
+    await indexer.update();
+
+    expect(call.mock.calls.filter(([method]) => method === "File.getList")).toHaveLength(2);
+    expect(db.getRemoteNode("f0")?.path).toBe("/Bound/file0.md");
+    expect(db.getCursor("account")?.gsp).toBe("exists:3");
+    db.close();
+  });
+
+  it("compares sorted listings across different page and node orders", async () => {
+    const { db, call, indexer, nodes } = await harness();
+    const original = call.getMockImplementation()!; let version = 0;
+    call.mockImplementation(async (method, input) => {
+      if (method === "User.getVersion") return { ver: String(++version) };
+      if (Number(input.page) === 1) nodes.reverse();
+      return original(method, input);
+    });
+    await indexer.update();
+    expect(call.mock.calls.filter(([method]) => method === "File.getList")).toHaveLength(4);
+    expect(db.getRemoteNodes()).toHaveLength(205);
+    expect(db.getCursor("account")).toMatchObject({ gsp: "exists:3", remoteVersion: 3, snapshotComplete: true });
+    db.close();
+  });
+
+  it.each(["file_hash", "count_size", "modify_time", "nv", "name", "pid", "nid"] as const)(
+    "does not publish a stable signature while %s keeps changing", async field => {
+      const { db, call, indexer, nodes } = await harness(1);
+      await indexer.update(); const cursor = db.getCursor("account"); const snapshot = db.getRemoteNodes();
+      const original = call.getMockImplementation()!; let version = 0; let scans = 0;
+      call.mockImplementation(async (method, input) => {
+        if (method === "User.getVersion") return { ver: String(++version) };
+        const value = String(++scans);
+        nodes[0]![field] = field === "name" ? `/Bound/changed-${value}.md` : value;
+        return original(method, input);
+      });
+      await expect(indexer.update()).rejects.toThrow("云端文件仍在变化");
+      expect(scans).toBe(3);
+      expect(db.getCursor("account")).toEqual(cursor); expect(db.getRemoteNodes()).toEqual(snapshot);
+      db.close();
+    },
+  );
+
+  it.each([false, true])("includes failure identities before merging old children (failures change: %s)", async changing => {
+    const { db, call, indexer } = await harness(0);
+    await indexer.update();
+    db.upsertRemoteNode({ nid: "old", pid: "a", path: "/Bound/a/old.md", name: "old.md",
+      isDir: false, version: 1, hash: "old", size: 3, mtime: 1 });
+    const snapshot = db.getRemoteNodes(); const cursor = db.getCursor("account");
+    let version = 0; let scans = 0;
+    call.mockImplementation(async (method, input) => {
+      if (method === "User.getVersion") return { ver: String(++version) };
+      if (input.path === "/Bound/") {
+        scans++;
+        return { node_list: [{ nid: "a", name: "a", type: 1 }, { nid: "b", name: "b", type: 1 }], total: 2 };
+      }
+      const failedPath = changing && scans % 2 === 0 ? "/Bound/b/" : "/Bound/a/";
+      if (input.path === failedPath) throw new OpenApiError("无效的文件名", 456);
+      return { node_list: [], total: 0 };
+    });
+    if (changing) {
+      await expect(indexer.update()).rejects.toThrow("云端文件仍在变化");
+      expect(scans).toBe(3);
+      expect(db.getCursor("account")).toEqual(cursor); expect(db.getRemoteNodes()).toEqual(snapshot);
+    } else {
+      await indexer.update();
+      expect(scans).toBe(2); expect(db.getRemoteNode("old")?.hash).toBe("old");
+      expect(db.getCursor("account")).toMatchObject({ gsp: "exists:3", remoteVersion: 3, snapshotComplete: false });
+    }
+    db.close();
+  });
+
+  it("includes root existence in otherwise empty directory signatures", async () => {
+    const { db, call, indexer } = await harness(0);
+    let version = 0; let scans = 0;
+    call.mockImplementation(async method => {
+      if (method === "User.getVersion") return { ver: String(++version) };
+      if (++scans % 2 === 1) throw new OpenApiError("源文件不存在", 3008);
+      return { node_list: [], total: 0 };
+    });
+    await expect(indexer.update()).rejects.toThrow("云端文件仍在变化");
+    expect(scans).toBe(3); expect(db.getCursor("account")).toBeUndefined();
     db.close();
   });
 
