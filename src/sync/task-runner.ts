@@ -1,10 +1,15 @@
 import { SyncDatabase, type SyncTask, type TaskKind } from "../storage/database.js";
-import { OpenApiError } from "../net/openapi-client.js";
+import { CloudIdentityUnavailableError, OpenApiError } from "../net/openapi-client.js";
 import { syncRestrictionError } from "./quota.js";
 import { TaskSkippedError } from "./file-policy.js";
 import { DownloadCacheError } from "../transfer/download-cache.js";
 
 export type TaskExecutor = (task: SyncTask) => Promise<void>;
+
+/** The user's local file changed while a snapshot based task was running. */
+export class StaleTaskError extends Error {
+  constructor(message: string) { super(message); this.name = "StaleTaskError"; }
+}
 
 /** Only network/server throttling is safe to replay automatically. A rejected
  * name, permission, quota, or local mutation will not become valid by waiting. */
@@ -35,6 +40,8 @@ export interface TaskRunnerOptions {
   onRetryWait?: (until: number) => void;
   taskIds?: readonly string[];
   onTaskSettled?: (task: SyncTask, outcome: "completed" | "skipped") => void;
+  onStale?: (task: SyncTask, error: StaleTaskError) => void;
+  onCloudUnavailable?: (task: SyncTask, error: CloudIdentityUnavailableError) => void;
 }
 
 export class TaskRunner {
@@ -86,6 +93,25 @@ export class TaskRunner {
       
       await this.checkpoint();
     } catch (error) {
+      if (error instanceof StaleTaskError) {
+        // A stale snapshot is recoverable. Leave the task queued for the next
+        // scan, stop this batch, and never turn it into a permanent failure.
+        this.database.deferTask(task.id, error.message);
+        this.stopped = true;
+        this.options.onStale?.(task, error);
+        await this.checkpoint();
+        return true;
+      }
+      if (error instanceof CloudIdentityUnavailableError) {
+        // A 314 can be returned after a write has been dispatched. Defer the
+        // task and let the engine re-scan/reconcile it instead of blindly
+        // replaying a potentially successful mutation.
+        this.database.deferTask(task.id, "云端暂时不可用，等待重试");
+        this.stopped = true;
+        this.options.onCloudUnavailable?.(task, error);
+        await this.checkpoint();
+        return true;
+      }
       if (error instanceof TaskSkippedError) {
         this.database.skipRunningTask(task.id);
         this.skipped++;

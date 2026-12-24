@@ -8,6 +8,19 @@ describe("plugin settings", () => {
     expect(pollIntervalMs(DEFAULT_SETTINGS)).toBe(3 * 60_000);
   });
 
+  it("defaults and normalizes sync and conflict strategies", () => {
+    expect(DEFAULT_SETTINGS.syncStrategy).toBe("two-way");
+    expect(DEFAULT_SETTINGS.conflictStrategy).toBe("clean-merge");
+    expect(normalizeSettings({ syncStrategy: "invalid" as never, conflictStrategy: "invalid" as never }))
+      .toMatchObject({ syncStrategy: "two-way", conflictStrategy: "clean-merge" });
+    for (const syncStrategy of ["two-way", "send-only", "send-only-overwrite-remote", "receive-only", "receive-only-restore-local"] as const) {
+      expect(normalizeSettings({ syncStrategy }).syncStrategy).toBe(syncStrategy);
+    }
+    for (const conflictStrategy of ["clean-merge", "merge-with-markers", "local-wins", "remote-wins"] as const) {
+      expect(normalizeSettings({ conflictStrategy }).conflictStrategy).toBe(conflictStrategy);
+    }
+  });
+
   it.each([undefined, null, {}, { mode: "invalid" }, { mode: "" }])("falls back to automatic for absent or invalid settings %j", input => {
     expect(normalizeSettings(input as never).mode).toBe("automatic");
   });

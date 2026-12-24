@@ -2,7 +2,7 @@ import type { DeviceContext } from "./device-context.js";
 import { assertProductionOpenApiUrl } from "./production-url.js";
 import { createSignedOpenApiParams } from "./signing.js";
 import { RequestScheduler, isRateLimitError } from "./request-scheduler.js";
-import { cancellable } from "./cancellation.js";
+import { cancellable, RequestCancelledError } from "./cancellation.js";
 
 
 export type OpenApiMethod =
@@ -21,6 +21,13 @@ export type OpenApiMethod =
   | "Sync.addFile"
   | "Sync.getDownloadInfo"
   | "Oauth.getAccessTokenByOauthCode";
+
+const READ_IDENTITY_RETRY_METHODS = new Set<OpenApiMethod>([
+  "User.getVersion", "File.getList", "Incr.getBgsp", "Incr.getGlobalNodes", "Incr.getIncrGlobal",
+  "User.getUserDetail", "Enterprise.getListByUser", "Sync.getDownloadInfo",
+]);
+const CLOUD_IDENTITY_RETRIES = 3;
+const IDENTITY_RETRY_DELAYS_MS = [1000, 2000, 4000] as const;
 
 const SIGNED_FIELDS: Record<OpenApiMethod, readonly string[]> = {
   "User.getUserDetail": ["qid", "method"],
@@ -62,6 +69,23 @@ export class OpenApiError extends Error {
   }
 }
 
+/** The cloud account identity could not be resolved. This is recoverable when
+ * the service-side eid/token cache is temporarily unavailable, but it must not
+ * be treated as an authentication failure or as an empty remote directory. */
+export class CloudIdentityUnavailableError extends OpenApiError {
+  constructor(traceId?: string) {
+    super("云端身份暂时不可用", 314, traceId);
+    this.name = "CloudIdentityUnavailableError";
+  }
+}
+
+export function isCloudIdentityUnavailable(error: unknown): error is CloudIdentityUnavailableError {
+  if (error instanceof CloudIdentityUnavailableError) return true;
+  if (error instanceof OpenApiError && error.errno === 314) return true;
+  const value = error instanceof Error ? error.message : String(error);
+  return /(?:errno\s*[:=]?\s*314|错误码\s*314|eid\s+invalid)/iu.test(value);
+}
+
 interface OpenApiEnvelope<T> {
   errno: number;
   errmsg?: string;
@@ -99,6 +123,7 @@ export interface OpenApiClientOptions {
   transport: HttpTransport;
   retries?: number;
   scheduler?: RequestScheduler;
+  onCloudIdentityRetry?: (attempt: number, maxAttempts: number) => void;
 }
 
 function delay(milliseconds: number): Promise<void> {
@@ -107,6 +132,10 @@ function delay(milliseconds: number): Promise<void> {
 
 export class OpenApiClient {
   private readonly scheduler: RequestScheduler;
+  // All calls made by one client share the same short identity-recovery wait.
+  // This prevents concurrent file tasks from each starting an independent
+  // 1s/2s/4s recovery sequence for the same account.
+  private identityRecovery?: { until: number; delayMs: number };
   constructor(private readonly options: OpenApiClientOptions) {
     assertProductionOpenApiUrl(options.baseUrl);
     this.scheduler = options.scheduler ?? new RequestScheduler();
@@ -117,14 +146,19 @@ export class OpenApiClient {
     assertProductionOpenApiUrl(this.options.baseUrl);
     const retries = this.options.retries ?? 2;
     let transientAttempt = 0;
+    let identityAttempt = 0;
     let refreshed = false;
+    const checkCurrent = (): void => {
+      check();
+      if (signal?.aborted) throw new RequestCancelledError();
+    };
     const expiresAt = this.options.accessTokenExpiresAt?.() ?? 0;
     if (expiresAt > 0 && Date.now() >= expiresAt - 60_000 && this.options.refreshAccessToken) {
       await this.options.refreshAccessToken();
       refreshed = true;
     }
     while (true) {
-      check();
+      checkCurrent();
       const startedAt = Date.now();
       let status: number | undefined;
       try {
@@ -134,15 +168,15 @@ export class OpenApiClient {
             url: request.url,
             method: "GET",
             headers: { "Access-Token": request.accessToken, Accept: "application/json" },
-          }), signal, check);
+          }), signal, checkCurrent);
           const envelope = parseOpenApiEnvelope<T>(result);
           if (result.status === 429 || (envelope?.errno && isRateLimitError(envelope.errmsg ?? ""))) {
             // Publish cooldown before releasing the metadata queue to another request.
             this.scheduler.coolDown(transientAttempt);
           }
           return result;
-        }, check);
-        check();
+        }, checkCurrent);
+        checkCurrent();
         status = response.status;
         if (response.status === 401 && !refreshed && this.options.refreshAccessToken) {
           await this.options.refreshAccessToken();
@@ -157,6 +191,16 @@ export class OpenApiClient {
         }
         const envelope = parseOpenApiEnvelope<T>(response);
         if (!envelope) throw new OpenApiError("Invalid OpenAPI response");
+        const identityUnavailable = envelope.errno === 314 || /eid\s+invalid/iu.test(envelope.errmsg ?? "");
+        if (identityUnavailable) {
+          if (!READ_IDENTITY_RETRY_METHODS.has(method) || identityAttempt >= CLOUD_IDENTITY_RETRIES) {
+            throw new CloudIdentityUnavailableError(envelope.trace_id);
+          }
+          const retryInMs = IDENTITY_RETRY_DELAYS_MS[identityAttempt] ?? IDENTITY_RETRY_DELAYS_MS.at(-1)!;
+          identityAttempt++;
+          await this.waitForIdentityRecovery(retryInMs, checkCurrent);
+          continue;
+        }
         if (envelope.errno !== 0) {
           throw new OpenApiError(envelope.errmsg || `OpenAPI error ${envelope.errno}`, envelope.errno, envelope.trace_id);
         }
@@ -172,14 +216,33 @@ export class OpenApiClient {
         const retryInMs = terminal ? undefined : 250 * 2 ** transientAttempt;
         
         if (terminal) throw error;
-        if (limited) await this.scheduler.wait(check);
+        if (limited) await this.scheduler.wait(checkCurrent);
         else {
           const until = Date.now() + retryInMs!;
-          while (Date.now() < until) { check(); await delay(Math.min(100, until - Date.now())); }
+          while (Date.now() < until) { checkCurrent(); await delay(Math.min(100, until - Date.now())); }
         }
         transientAttempt++;
       }
     }
+  }
+
+  private async waitForIdentityRecovery(retryInMs: number, check: () => void): Promise<void> {
+    const now = Date.now();
+    const active = this.identityRecovery && this.identityRecovery.until > now ? this.identityRecovery : undefined;
+    const recovery = active ?? { until: now + retryInMs, delayMs: retryInMs };
+    if (!active) {
+      this.identityRecovery = recovery;
+      this.options.onCloudIdentityRetry?.(
+        IDENTITY_RETRY_DELAYS_MS.indexOf(recovery.delayMs as (typeof IDENTITY_RETRY_DELAYS_MS)[number]) + 1,
+        CLOUD_IDENTITY_RETRIES,
+      );
+    }
+    while (Date.now() < recovery.until) {
+      check();
+      await delay(Math.min(100, recovery.until - Date.now()));
+    }
+    check();
+    if (this.identityRecovery === recovery) this.identityRecovery = undefined;
   }
 
   private createRequest(method: OpenApiMethod, input: Record<string, string | number | boolean | null | undefined>): { url: string; accessToken: string } {

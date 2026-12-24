@@ -88,7 +88,7 @@ vi.mock("../src/storage/persistence.js", () => ({ DatabasePersistence: {} }));
 
 import YunpanSyncPlugin from "../src/main.js";
 import { YunpanStatusView, type StatusViewOwner } from "../src/ui/status-view.js";
-import { SyncTaskPreviewModal, SyncProgressModal } from "../src/ui/sync-modal.js";
+import { ConflictPolicyConfirmModal, SyncPolicyConfirmModal, SyncPolicyModal, SyncTaskPreviewModal, SyncProgressModal } from "../src/ui/sync-modal.js";
 import type { SyncTask } from "../src/storage/database.js";
 import type { EngineStatus } from "../src/sync/engine.js";
 import type { FileTransferProgress } from "../src/sync/progress.js";
@@ -975,6 +975,89 @@ describe("initial sync countdown", () => {
     await vi.advanceTimersByTimeAsync(20000);
     expect(result).not.toHaveBeenCalled();
     modal.cancel(); await choice;
+  });
+});
+
+describe("sync policy selection modal", () => {
+  it("updates rules and warning when the selected strategy changes", async () => {
+    const modal = new SyncPolicyModal({ app: {} } as never,
+      { syncStrategy: "two-way", conflictStrategy: "clean-merge" }, "/Obsidian/", "manual");
+    const result = modal.choose();
+    const root = modal.contentEl as unknown as InstanceType<typeof Element>;
+    expect(root.all().some(el => el.text === "双向同步")).toBe(true);
+    const radios = root.all().filter(el => el.tag === "input");
+    radios[2]!.checked = true;
+    radios[2]!.listeners.get("change")!();
+    expect(root.all().some(el => el.text === "仅发送：覆盖云端变更")).toBe(true);
+    expect(root.all().some(el => el.text.includes("可能删除云端多余文件"))).toBe(true);
+    const confirm = root.all().find(el => el.tag === "button" && el.text === "覆盖云端并发送")!;
+    confirm.listeners.get("click")!();
+    expect(await result).toEqual({ syncStrategy: "send-only-overwrite-remote", conflictStrategy: "clean-merge", scope: "settings" });
+  });
+
+  it("defaults to settings scope and can select this run only", async () => {
+    const modal = new SyncPolicyModal({ app: {} } as never,
+      { syncStrategy: "two-way", conflictStrategy: "clean-merge" }, "/Obsidian/", "manual");
+    const result = modal.choose();
+    const root = modal.contentEl as unknown as InstanceType<typeof Element>;
+    const once = root.all().find(el => el.tag === "input" && el.value === "once")!;
+    expect(root.all().some(el => el.tag === "input" && el.value === "settings" && el.checked)).toBe(true);
+    once.checked = true; once.listeners.get("change")!();
+    const confirm = root.all().find(el => el.tag === "button" && el.text === "确认同步")!;
+    confirm.listeners.get("click")!();
+    expect(await result).toEqual({ syncStrategy: "two-way", conflictStrategy: "clean-merge", scope: "once" });
+  });
+
+  it("only shows conflict choices for two-way synchronization", async () => {
+    const modal = new SyncPolicyModal({ app: {} } as never,
+      { syncStrategy: "two-way", conflictStrategy: "remote-wins" }, "/Obsidian/", "manual");
+    const result = modal.choose();
+    const root = modal.contentEl as unknown as InstanceType<typeof Element>;
+    const send = root.all().find(el => el.tag === "input" && el.value === "send-only")!;
+    send.checked = true; send.listeners.get("change")!();
+    expect(root.all().some(el => el.text === "冲突处理")).toBe(false);
+    expect(root.all().some(el => el.text?.includes("服务器优先"))).toBe(false);
+    const twoWay = root.all().find(el => el.tag === "input" && el.value === "two-way")!;
+    twoWay.checked = true; twoWay.listeners.get("change")!();
+    expect(root.all().some(el => el.text === "冲突处理")).toBe(true);
+    expect(root.all().some(el => el.text === "服务器优先（覆盖本地）")).toBe(true);
+    root.all().find(el => el.tag === "button" && el.text === "取消")!.listeners.get("click")!();
+    await result;
+  });
+
+  it("returns undefined when cancelled", async () => {
+    const modal = new SyncPolicyModal({ app: {} } as never,
+      { syncStrategy: "two-way", conflictStrategy: "clean-merge" }, "/Obsidian/", "manual");
+    const result = modal.choose();
+    const root = modal.contentEl as unknown as InstanceType<typeof Element>;
+    root.all().find(el => el.tag === "button" && el.text === "取消")!.listeners.get("click")!();
+    expect(await result).toBeUndefined();
+  });
+
+  it("uses a separate settings confirmation layout", async () => {
+    const modal = new SyncPolicyConfirmModal({ app: {} } as never, "send-only-overwrite-remote");
+    const result = modal.confirm();
+    const root = modal.contentEl as unknown as InstanceType<typeof Element>;
+    expect(root.all().some(el => el.text === "确认同步策略")).toBe(true);
+    expect(root.all().some(el => el.text === "仅发送：覆盖云端变更")).toBe(true);
+    expect(root.all().some(el => el.text === "情况")).toBe(true);
+    expect(root.all().some(el => el.text === "本次处理")).toBe(true);
+    expect(root.all().some(el => el.text?.includes("可能删除云端多余文件"))).toBe(true);
+    expect(root.all().some(el => el.tag === "input")).toBe(false);
+    expect(root.all().some(el => el.text?.startsWith("云端目录："))).toBe(false);
+    expect(root.all().some(el => el.text?.includes("首次同步需处理所有文件"))).toBe(false);
+    root.all().find(el => el.tag === "button" && el.text === "取消")!.listeners.get("click")!();
+    expect(await result).toBeUndefined();
+  });
+
+  it("confirms a conflict strategy in its own settings modal", async () => {
+    const modal = new ConflictPolicyConfirmModal({ app: {} } as never, "remote-wins");
+    const result = modal.confirm();
+    const root = modal.contentEl as unknown as InstanceType<typeof Element>;
+    expect(root.all().some(el => el.text === "确认冲突策略")).toBe(true);
+    expect(root.all().some(el => el.text === "服务器优先（覆盖本地）")).toBe(true);
+    root.all().find(el => el.tag === "button" && el.text === "确认")!.listeners.get("click")!();
+    expect(await result).toBe(true);
   });
 });
 

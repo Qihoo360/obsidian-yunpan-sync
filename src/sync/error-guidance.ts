@@ -1,8 +1,8 @@
-import { OpenApiError } from "../net/openapi-client.js";
+import { isCloudIdentityUnavailable, OpenApiError } from "../net/openapi-client.js";
 import { WindowsPathError } from "../domain/paths.js";
 import { syncRestrictionError } from "./quota.js";
 
-export type SyncErrorCategory = "network" | "space" | "membership" | "cloud-capacity" | "quota-unknown" | "permission" | "occupied" | "authentication" | "destination" | "windows-path" | "cloud-path" | "unknown";
+export type SyncErrorCategory = "cloud-unavailable" | "network" | "space" | "membership" | "cloud-capacity" | "quota-unknown" | "permission" | "occupied" | "authentication" | "destination" | "windows-path" | "cloud-path" | "unknown";
 
 export interface SyncErrorGuidance {
   category: SyncErrorCategory;
@@ -32,7 +32,10 @@ export function classifySyncError(error: unknown): SyncErrorGuidance {
   const errno = error instanceof OpenApiError ? error.errno : (raw.match(/\(errno: (-?\d+)\)/)?.[1] ?? raw.match(/错误码 (-?\d+)/)?.[1]);
   const trace = error instanceof OpenApiError ? error.traceId : (raw.match(/\(trace_id: ([\w.:-]+)\)/)?.[1] ?? raw.match(/追踪编号 ([\w.:-]+)/)?.[1]);
   let guidance: SyncErrorGuidance;
-  if (Number(errno) === 3028) guidance = { category: "unknown", title: "文件内容不符合云端规则", detail: "云端判定文件包含违规内容，无法上传。请确认文件内容后再重试。" };
+  if (isCloudIdentityUnavailable(error) || Number(errno) === 314 || /eid\s+invalid/iu.test(raw)) guidance = {
+    category: "cloud-unavailable", title: "云端暂时不可用", detail: "云端连接暂时不可用，请稍后重试。",
+  };
+  else if (Number(errno) === 3028) guidance = { category: "unknown", title: "文件内容不符合云端规则", detail: "云端判定文件包含违规内容，无法上传。请确认文件内容后再重试。" };
   else if (Number(errno) === 3128) guidance = { category: "unknown", title: "文件受到服务端限制", detail: "云端因法律法规或服务规则限制了该文件操作，无法上传。请更换文件或联系云盘支持。" };
   else guidance = classifyError(error);
   // Persisted failures contain the backend references in their message. Remove
@@ -42,8 +45,10 @@ export function classifySyncError(error: unknown): SyncErrorGuidance {
     .replace(/\s*\(trace_id:\s*[\w.:-]+\)/gi, "")
     .replace(/\s*[（(]错误码\s*-?\d+，?\s*追踪编号\s*[\w.:-]+[）)]/gu, "")
     .trim();
-  const references = [errno === undefined || guidance.detail.includes(`错误码 ${errno}`) ? "" : `错误码 ${errno}`,
-    !trace || guidance.detail.includes(`追踪编号 ${trace}`) ? "" : `追踪编号 ${trace}`].filter(Boolean);
+  const references = guidance.category === "cloud-unavailable" ? [] : [
+    errno === undefined || guidance.detail.includes(`错误码 ${errno}`) ? "" : `错误码 ${errno}`,
+    !trace || guidance.detail.includes(`追踪编号 ${trace}`) ? "" : `追踪编号 ${trace}`,
+  ].filter(Boolean);
   const path = raw.match(/^读取云端目录失败：(.+?)。/u)?.[1];
   if (path && !guidance.detail.includes(path)) guidance.detail += ` 路径及操作：${path}。`;
   if (references.length) guidance.detail += `（${references.join("，")}）`;

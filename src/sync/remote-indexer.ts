@@ -1,4 +1,4 @@
-import { OpenApiError, type OpenApiMethod } from "../net/openapi-client.js";
+import { isCloudIdentityUnavailable, OpenApiError, type OpenApiMethod } from "../net/openapi-client.js";
 import { SyncDatabase, type RemoteNode } from "../storage/database.js";
 import { WorkScheduler } from "./work-scheduler.js";
 import { normalizeRemoteRoot, validateWindowsPathSegment, WindowsPathError } from "../domain/paths.js";
@@ -6,6 +6,9 @@ import { normalizeRemoteRoot, validateWindowsPathSegment, WindowsPathError } fro
 // Use the existing cursor columns to distinguish scoped snapshots from legacy
 // global cursors. Migration replaces only the index, never tasks or baselines.
 export function directorySnapshotScope(root: string): string { return `directory-v1:${normalizeRemoteRoot(root)}`; }
+
+export const DEFAULT_REMOTE_PAGE_SIZE = 500;
+const DIRECTORY_COUNT_RETRIES = 3;
 
 interface RemoteApi {
   call<T>(method: OpenApiMethod, input: Record<string, string | number | boolean | null | undefined>): Promise<T>;
@@ -72,7 +75,7 @@ function fileSize(value: unknown): number {
   return Number.isFinite(size) && size >= 0 ? size : -1;
 }
 
-function directoryPage(value: unknown): { nodes: RawNode[]; hasNext: boolean; total?: number } {
+function directoryPage(value: unknown): { nodes: RawNode[]; hasNext?: boolean; total?: number } {
   let payload = value;
   for (let depth = 0; depth < 4; depth++) {
     if (typeof payload === "string") {
@@ -91,7 +94,8 @@ function directoryPage(value: unknown): { nodes: RawNode[]; hasNext: boolean; to
       if (next !== undefined && ![true, false, 1, 0, "1", "0", "true", "false"].includes(next as string)) break;
       // Missing pagination metadata must never turn a partial directory into deletions.
       if (next === undefined && total === undefined) break;
-      return { nodes: nodes as RawNode[], hasNext: next === true || next === 1 || next === "1" || next === "true", total };
+      return { nodes: nodes as RawNode[], hasNext: next === undefined ? undefined
+        : next === true || next === 1 || next === "1" || next === "true", total };
     }
     payload = record.data;
   }
@@ -213,7 +217,7 @@ export class RemoteIndexer {
     private readonly api: RemoteApi,
     private readonly database: SyncDatabase,
     private readonly accountKey: string,
-    private readonly pageSize = 200,
+    private readonly pageSize = DEFAULT_REMOTE_PAGE_SIZE,
     private readonly options: { check?: () => void; progress?: (stage: string, count: number) => void;
       work?: WorkScheduler; remoteRoot?: string } = {},
   ) { this.work = options.work ?? new WorkScheduler(options.check); }
@@ -317,10 +321,11 @@ export class RemoteIndexer {
     let previousListingSignature: string | undefined;
     // Offset pagination needs a stable account version or two identical scoped
     // listings, so account changes elsewhere do not starve this binding.
-    for (let attempt = 0; attempt < 3; attempt++) {
+    for (let attempt = 0, countRetries = 0; attempt < 3;) {
       this.failures.length = 0;
       this.fetched = 0;
       const nodes: RemoteNode[] = [];
+      let countMismatch = false;
       const seen = new Set<string>();
       const directories: Array<{ path: string; nid?: string }> = [{ path: root }];
       let rootExists = true;
@@ -336,6 +341,7 @@ export class RemoteIndexer {
               field: "file_name", order: "asc", thumb: 0, download_ext: 0,
             });
           } catch (error) {
+            if (isCloudIdentityUnavailable(error)) throw error;
             if (index === 0 && page === 1 && error instanceof OpenApiError && error.errno === 3008 &&
               !this.database.hasBases() && !this.database.isBindingConfirmed(this.accountKey)) {
               rootExists = false;
@@ -355,7 +361,7 @@ export class RemoteIndexer {
             throw error;
           }
           const result = directoryPage(response);
-          if (total !== undefined && result.total !== total) throw new Error("云端目录在分页期间发生变化，请重试");
+          if (total !== undefined && result.total !== total) countMismatch = true;
           total = result.total;
           for (const raw of result.nodes) {
             await this.work.step();
@@ -394,20 +400,32 @@ export class RemoteIndexer {
           this.fetched += result.nodes.length;
           this.options.progress?.("remote-process", this.fetched);
           await this.work.step(true);
-          if (total !== undefined && (count > total || (!result.hasNext && count < total && result.nodes.length === 0))) {
-            throw new Error("云端目录分页不完整，保留上次索引");
+          if (total !== undefined && count > total) countMismatch = true;
+          // Explicit page boundaries take precedence over an advisory total. A
+          // server-side page-size cap must not make a short page look complete.
+          const hasNext = result.hasNext ?? (result.nodes.length > 0 && total !== undefined && count < total);
+          if (!hasNext) {
+            if (total !== undefined && count !== total) countMismatch = true;
+            break;
           }
-          const hasNext = result.hasNext || (total !== undefined && count < total);
-          if (!hasNext) break;
           if (result.nodes.length === 0) throw new Error("云端目录分页没有前进，保留上次索引");
         }
       }
       const latestVersion = await this.directoryVersion();
+      // Retry the complete scoped listing, never combine pages from different
+      // scans. Persistent total discrepancies alone do not invalidate API data.
+      if (countMismatch && countRetries < DIRECTORY_COUNT_RETRIES) {
+        countRetries++;
+        previousListingSignature = undefined;
+        version = latestVersion;
+        continue;
+      }
       if (latestVersion !== version) {
         const signature = directoryListingSignature(nodes, this.failures, rootExists);
         if (signature !== previousListingSignature) {
           previousListingSignature = signature;
           version = latestVersion;
+          attempt++;
           continue;
         }
         // The account changed while reading, but the bound directory is

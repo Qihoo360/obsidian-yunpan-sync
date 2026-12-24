@@ -2,6 +2,7 @@ import initSqlJs from "sql.js";
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { Platform, TAbstractFile, TFile, TFolder } from "obsidian";
 import { SyncEngine } from "../src/sync/engine.js";
+import { CloudIdentityUnavailableError } from "../src/net/openapi-client.js";
 import { SyncDatabase } from "../src/storage/database.js";
 import { DEFAULT_SETTINGS, FILE_SIZE_MB, normalizeSettings, WORKSPACE_FILTER_RULES, type PluginSettings } from "../src/settings.js";
 import { cloudFileHashes } from "../src/transfer/hashes.js";
@@ -352,6 +353,70 @@ async function synchronize(engine: SyncEngine): Promise<void> {
 }
 
 describe("complete in-memory two-way synchronization", () => {
+  it("keeps the last remote index and baseline when cloud identity is unavailable", async () => {
+    const { vault, cloud, engine, db, statuses } = await harness();
+    vault.putFile("keep.md", "baseline");
+    await synchronize(engine);
+    const beforeSuccess = db.getLastSuccessfulSync();
+    const beforeNodes = db.getRemoteNodes();
+    const beforeBase = db.getBase("keep.md");
+    vault.delete("keep.md");
+    const original = cloud.api.call;
+    vi.spyOn(cloud.api, "call").mockImplementation(async (method, input) => {
+      if (method === "File.getList") throw new CloudIdentityUnavailableError("trace-314");
+      return original(method, input);
+    });
+
+    await expect(synchronize(engine)).rejects.toBeInstanceOf(CloudIdentityUnavailableError);
+
+    expect(db.getLastSuccessfulSync()).toBe(beforeSuccess);
+    expect(db.getRemoteNodes()).toEqual(beforeNodes);
+    expect(db.getBase("keep.md")).toEqual(beforeBase);
+    expect(db.listPendingTasks()).toHaveLength(0);
+    expect(db.listFailedTasks()).toHaveLength(0);
+    expect(cloud.paths()).toEqual(["keep.md"]);
+    expect(statuses.at(-1)).toMatchObject({ phase: "paused", message: "云端暂时不可用，等待重试" });
+    expect(statuses.at(-1)?.message).not.toMatch(/314|eid invalid|trace-314/i);
+  });
+
+  it("does not mark a write as successful when cloud identity fails after planning", async () => {
+    const { vault, cloud, engine, db, statuses } = await harness();
+    vault.putFile("keep.md", "baseline");
+    await synchronize(engine);
+    const beforeSuccess = db.getLastSuccessfulSync();
+    vault.putFile("new.md", "new content");
+    vi.spyOn(cloud.uploader, "upload").mockRejectedValue(new CloudIdentityUnavailableError("trace-314"));
+
+    await expect(synchronize(engine)).rejects.toBeInstanceOf(CloudIdentityUnavailableError);
+
+    expect(db.getLastSuccessfulSync()).toBe(beforeSuccess);
+    expect(db.listFailedTasks()).toEqual([]);
+    expect(db.listPendingTasks()).toEqual(expect.arrayContaining([expect.objectContaining({ path: "new.md", state: "queued" })]));
+    expect(statuses.at(-1)).toMatchObject({ phase: "paused", message: "云端暂时不可用，等待重试" });
+    expect(statuses.at(-1)?.message).not.toMatch(/314|eid invalid|trace-314/i);
+  });
+
+  it("completes synchronization without a user error after persistent cloud total discrepancies", async () => {
+    const { vault, cloud, engine, db, statuses } = await harness();
+    vault.putFile("local.md", "local upload");
+    await cloud.putFile("/Obsidian/remote.md", "remote download");
+    const call = cloud.api.call; let lists = 0;
+    vi.spyOn(cloud.api, "call").mockImplementation(async (method, input) => {
+      const result = await call(method, input);
+      if (method !== "File.getList") return result;
+      lists++; expect(input.page_size).toBe(500);
+      return { ...(result as object), total: 99 };
+    });
+    await synchronize(engine);
+    expect(lists).toBe(4);
+    expect(vault.text("remote.md")).toBe("remote download");
+    expect(cloud.text("/Obsidian/local.md")).toBe("local upload");
+    expect(db.getBase("remote.md")).toBeDefined();
+    expect(db.listPendingTasks()).toHaveLength(0);
+    expect(statuses.at(-1)).toMatchObject({ phase: "idle", failed: 0 });
+    expect(statuses.every(status => !status.lastError && status.phase !== "error")).toBe(true);
+  });
+
   it.each(["a".repeat(255), "长".repeat(85)])("preserves the complete tree under a shortened directory conflict: %s", async original => {
     const { vault, cloud, engine, db } = await harness();
     vault.mkdir(original); vault.mkdir(`${original}/nested`); vault.putFile(`${original}/nested/child.md`, "local child");
@@ -963,19 +1028,25 @@ describe("complete in-memory two-way synchronization", () => {
     for (const { pattern } of WORKSPACE_FILTER_RULES) expect(cloud.text(`/Obsidian/${pattern}`)).toBe("layout");
   });
 
-  it("still rejects ordinary files changed during upload", async () => {
+  it("replans ordinary files changed during upload without a permanent failure", async () => {
     const { vault, cloud, engine, db } = await harness();
     vault.putFile("note.md", "original");
+    await synchronize(engine);
+    let changed = false;
     const upload = cloud.uploader.upload.bind(cloud.uploader);
     vi.spyOn(cloud.uploader, "upload").mockImplementation(async input => {
       const result = await upload(input);
-      vault.putFile("note.md", "changed during transfer");
+      if (!changed) {
+        changed = true;
+        vault.putFile("note.md", "changed during transfer");
+      }
       return result;
     });
-    await expect(synchronize(engine)).rejects.toThrow("1 sync task failed");
-    expect(db.getBase("note.md")).toBeUndefined();
-    expect(db.listFailedTasks()).toEqual([expect.objectContaining({ lastError: "Local file changed during upload: note.md" })]);
-    expect(vault.text("note.md")).toBe("changed during transfer");
+    vault.putFile("note.md", "next local version");
+    await synchronize(engine);
+    expect(db.listFailedTasks()).toEqual([]);
+    expect(vault.text("note.md")).toBe("next local version");
+    expect(cloud.text("/Obsidian/note.md")).toBe("next local version");
   });
 
   it("reports structural operations as completed synchronization items", async () => {
@@ -2458,6 +2529,25 @@ describe("complete in-memory two-way synchronization", () => {
     expect(cloud.paths()).toEqual([conflict, "note.md"].sort());
     expect(vault.text("note.md")).toBe("remote");
     expect(vault.text(conflict!)).toBe("local");
+  });
+
+  it("writes deterministic conflict markers for real overlapping text edits", async () => {
+    const { vault, cloud, engine, db, settings } = await harness();
+    settings.conflictStrategy = "merge-with-markers";
+    const base = "before\noriginal\nafter\n";
+    const expected = "before\n<<<<<<< LOCAL\nfrom local\n=======\nfrom remote\n>>>>>>> REMOTE\nafter\n";
+    vault.putFile("note.md", base);
+    await cloud.putFile("/Obsidian/note.md", base);
+    await synchronize(engine);
+
+    vault.putFile("note.md", "before\nfrom local\nafter\n");
+    await cloud.putFile("/Obsidian/note.md", "before\nfrom remote\nafter\n");
+    await synchronize(engine);
+
+    expect(vault.text("note.md")).toBe(expected);
+    expect(cloud.text("/Obsidian/note.md")).toBe(expected);
+    expect(db.listUnresolvedConflicts()).toEqual([]);
+    expect(db.listPendingTasks()).toEqual([]);
   });
 
   it("preserves a local modification when the remote file was deleted", async () => {

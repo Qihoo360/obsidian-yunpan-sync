@@ -99,6 +99,9 @@ export class SyncDatabase {
         path TEXT PRIMARY KEY, nid TEXT, hash TEXT, size INTEGER NOT NULL, mtime INTEGER NOT NULL,
         kind TEXT NOT NULL, version INTEGER
       );
+      CREATE TABLE IF NOT EXISTS sync_base_content (
+        path TEXT PRIMARY KEY, hash TEXT NOT NULL, content BLOB NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS tasks (
         id TEXT PRIMARY KEY, kind TEXT NOT NULL, path TEXT NOT NULL, nid TEXT, state TEXT NOT NULL,
         expected_local_hash TEXT, expected_remote_version INTEGER, attempt INTEGER NOT NULL,
@@ -207,7 +210,7 @@ export class SyncDatabase {
 
   resetSyncState(): void {
     this.transaction(() => {
-      for (const table of ["cursors", "remote_nodes", "sync_base", "tasks", "suppressions", "transfer_blocks", "transfer_state", "download_blocks", "download_state"]) {
+      for (const table of ["cursors", "remote_nodes", "sync_base", "sync_base_content", "tasks", "suppressions", "transfer_blocks", "transfer_state", "download_blocks", "download_state"]) {
         this.db.run(`DELETE FROM ${table}`);
       }
     });
@@ -412,7 +415,7 @@ export class SyncDatabase {
         this.db.run("UPDATE remote_nodes SET path=$path,name=$name,pid=$pid WHERE nid=$nid", {
           $path: `${normalizedDestination}${suffix}`,
           $name: suffix ? node.name : rootName,
-          $pid: suffix || !parent ? node.pid : parent.nid,
+          $pid: suffix ? node.pid : (parent?.nid ?? "0"),
           $nid: node.nid,
         });
       }
@@ -457,8 +460,28 @@ export class SyncDatabase {
 
   deleteBase(path: string): void {
     const normalizedPath = normalizeVaultPath(path);
-    this.db.run("DELETE FROM sync_base WHERE lower(path)=lower($path)", { $path: normalizedPath });
+    this.transaction(() => {
+      this.db.run("DELETE FROM sync_base WHERE lower(path)=lower($path)", { $path: normalizedPath });
+      this.db.run("DELETE FROM sync_base_content WHERE lower(path)=lower($path)", { $path: normalizedPath });
+    });
   }
+
+  putBaseContent(path: string, hash: string, content: Uint8Array): void {
+    const normalizedPath = normalizeVaultPath(path);
+    this.db.run(`INSERT INTO sync_base_content(path,hash,content) VALUES($path,$hash,$content)
+      ON CONFLICT(path) DO UPDATE SET hash=excluded.hash,content=excluded.content`, {
+      $path: normalizedPath, $hash: hash, $content: content,
+    });
+  }
+
+  getBaseContent(path: string, hash?: string): Uint8Array | undefined {
+    const normalizedPath = normalizeVaultPath(path);
+    const row = rowObject<{ hash: unknown; content: unknown }>(this.db,
+      "SELECT hash,content FROM sync_base_content WHERE lower(path)=lower($path) LIMIT 1", { $path: normalizedPath });
+    if (!row || (hash && String(row.hash).toLowerCase() !== hash.toLowerCase())) return undefined;
+    return row.content instanceof Uint8Array ? new Uint8Array(row.content) : undefined;
+  }
+
 
   deleteBaseTree(path: string): void {
     const normalizedPath = normalizeVaultPath(path);
@@ -468,7 +491,10 @@ export class SyncDatabase {
       return candidateKey === key || candidateKey.startsWith(`${key}/`);
     });
     this.transaction(() => {
-      for (const candidate of paths) this.deleteBase(candidate);
+      for (const candidate of paths) {
+        this.db.run("DELETE FROM sync_base WHERE lower(path)=lower($path)", { $path: candidate });
+        this.db.run("DELETE FROM sync_base_content WHERE lower(path)=lower($path)", { $path: candidate });
+      }
     });
   }
 
@@ -476,9 +502,10 @@ export class SyncDatabase {
     const normalizedSource = normalizeVaultPath(source);
     const normalizedDestination = normalizeVaultPath(destination);
     const query = this.db.exec("SELECT path FROM sync_base")[0];
-    if (!query) return;
+    const contentQuery = this.db.exec("SELECT path FROM sync_base_content")[0];
+    if (!query && !contentQuery) return;
     const sourceKey = normalizedSource.toLocaleLowerCase("en-US");
-    const mappings = query.values.map((row) => {
+    const mappings = (query?.values ?? []).map((row) => {
       const oldPath = normalizeVaultPath(String(row[0]));
       const oldKey = oldPath.toLocaleLowerCase("en-US");
       return { oldPath, oldKey };
@@ -486,15 +513,26 @@ export class SyncDatabase {
       const suffix = oldPath.length === normalizedSource.length ? "" : oldPath.slice(normalizedSource.length);
       return { oldPath, newPath: `${normalizedDestination}${suffix}` };
     });
+    const contentMappings = (contentQuery?.values ?? []).map((row) => normalizeVaultPath(String(row[0])))
+      .filter((oldPath) => { const key = oldPath.toLocaleLowerCase("en-US"); return key === sourceKey || key.startsWith(`${sourceKey}/`); })
+      .map((oldPath) => ({ oldPath, newPath: `${normalizedDestination}${oldPath.length === normalizedSource.length ? "" : oldPath.slice(normalizedSource.length)}` }));
     const token = `.__yunpan_sync_move_${Date.now()}_${Math.random().toString(36).slice(2)}`;
     this.transaction(() => {
       mappings.forEach(({ oldPath }, index) => this.db.run(
         "UPDATE sync_base SET path=$temporary WHERE lower(path)=lower($path)",
-        { $temporary: `${token}_${index}`, $path: oldPath },
+        { $temporary: `${token}_b_${index}`, $path: oldPath },
       ));
       mappings.forEach(({ newPath }, index) => this.db.run(
         "UPDATE sync_base SET path=$destination WHERE path=$temporary",
-        { $destination: newPath, $temporary: `${token}_${index}` },
+        { $destination: newPath, $temporary: `${token}_b_${index}` },
+      ));
+      contentMappings.forEach(({ oldPath }, index) => this.db.run(
+        "UPDATE sync_base_content SET path=$temporary WHERE lower(path)=lower($path)",
+        { $temporary: `${token}_c_${index}`, $path: oldPath },
+      ));
+      contentMappings.forEach(({ newPath }, index) => this.db.run(
+        "UPDATE sync_base_content SET path=$destination WHERE path=$temporary",
+        { $destination: newPath, $temporary: `${token}_c_${index}` },
       ));
     });
   }

@@ -17,13 +17,14 @@ export const YUNPAN_STATUS_VIEW = "yunpan-sync-status-view";
 
 export interface StatusViewOwner {
   currentStatus: EngineStatus;
+  lastSuccessfulSync?: number;
   isPaused: boolean;
   remoteRootSelected: boolean;
   transferProgress: readonly FileTransferProgress[];
   failedTasks: readonly SyncTask[];
   isSyncing: boolean;
   conflicts: readonly SyncConflict[];
-  syncNow(): Promise<void>;
+  syncNowManually(): Promise<void>;
   cancelSync(): void;
   retryFailed(): Promise<void>;
   setPaused(paused: boolean): Promise<void>;
@@ -143,7 +144,8 @@ export class YunpanStatusView extends ItemView {
       const metric = metrics.createDiv(); metric.createSpan({ text: String(value) });
       metric.createEl("small", { text: label });
     }
-    if (status.lastSuccess) container.createDiv({ text: `最近同步 ${new Date(status.lastSuccess).toLocaleString()}`,
+    const lastSuccess = this.owner.lastSuccessfulSync ?? status.lastSuccess;
+    if (lastSuccess) container.createDiv({ text: `上一次同步 ${new Date(lastSuccess).toLocaleString()}`,
       cls: "setting-item-description" });
     const errorMessage = membershipExpired ? status.restriction?.message : status.lastError;
     if (errorMessage) {
@@ -254,7 +256,7 @@ export class YunpanStatusView extends ItemView {
       return;
     }
     if (!this.owner.isSyncing && !this.owner.isPaused) controls.addButton(button => button.setButtonText("立即同步").setCta()
-      .onClick(() => void this.owner.syncNow()));
+      .onClick(() => void this.owner.syncNowManually()));
     controls.addButton(button => button
       .setButtonText(stopping ? "正在停止…" : this.owner.isSyncing ? "停止同步" : action.label)
       .setDisabled(stopping)
@@ -265,7 +267,7 @@ export class YunpanStatusView extends ItemView {
         if (current.kind === "resume") void this.owner.setPaused(false);
         else if (current.kind === "pause") void this.owner.setPaused(true);
         else if (this.owner.currentStatus.failed > 0) void this.owner.retryFailed();
-        else void this.owner.syncNow();
+        else void this.owner.syncNowManually();
       }));
   }
 

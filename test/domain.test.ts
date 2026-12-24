@@ -151,6 +151,18 @@ describe("sync domain contracts", () => {
     expect(planThreeWay(same, same, undefined).action).toBe("delete-local");
   });
 
+  it("applies directional and overwrite strategies in the planner", () => {
+    const base = { hash: "base", size: 4, mtime: 1, kind: "file" as const };
+    const local = { hash: "local", size: 5, mtime: 2, kind: "file" as const };
+    const remote = { hash: "remote", size: 6, mtime: 3, kind: "file" as const };
+    expect(planThreeWay(base, base, remote, { syncStrategy: "send-only", conflictStrategy: "clean-merge" }).action).toBe("none");
+    expect(planThreeWay(base, local, base, { syncStrategy: "receive-only", conflictStrategy: "clean-merge" }).action).toBe("none");
+    expect(planThreeWay(base, undefined, remote, { syncStrategy: "send-only-overwrite-remote", conflictStrategy: "remote-wins" }).action).toBe("delete-remote");
+    expect(planThreeWay(base, local, undefined, { syncStrategy: "receive-only-restore-local", conflictStrategy: "local-wins" }).action).toBe("delete-local");
+    expect(planThreeWay(base, local, remote, { syncStrategy: "two-way", conflictStrategy: "remote-wins" }))
+      .toMatchObject({ action: "conflict", resolution: "remote-wins" });
+  });
+
   it("creates stable unique conflict names", () => {
     const at = new Date("2026-10-20T01:02:03Z");
     const localStamp = `${at.getFullYear()}${String(at.getMonth() + 1).padStart(2, "0")}${String(at.getDate()).padStart(2, "0")}-${String(at.getHours()).padStart(2, "0")}${String(at.getMinutes()).padStart(2, "0")}${String(at.getSeconds()).padStart(2, "0")}`;

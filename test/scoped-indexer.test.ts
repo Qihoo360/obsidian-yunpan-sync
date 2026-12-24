@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import initSqlJs from "sql.js";
-import { RemoteIndexer, directorySnapshotScope } from "../src/sync/remote-indexer.js";
+import { DEFAULT_REMOTE_PAGE_SIZE, RemoteIndexer, directorySnapshotScope } from "../src/sync/remote-indexer.js";
 import { SyncDatabase } from "../src/storage/database.js";
 import { OpenApiError } from "../src/net/openapi-client.js";
 
@@ -51,6 +51,125 @@ describe("bound-directory cloud index", () => {
       expect.objectContaining({ path: "/Bound/", page: 2, page_size: 200, download_ext: 0 }),
     ]);
     expect(call.mock.calls.some(([method]) => method.startsWith("Incr."))).toBe(false);
+    db.close();
+  });
+
+  it("requests 500 nodes per page by default", async () => {
+    const { db, call } = await harness(505);
+    const indexer = new RemoteIndexer({ call } as never, db, "account", undefined, { remoteRoot: "/Bound/" });
+    await indexer.update();
+    expect(DEFAULT_REMOTE_PAGE_SIZE).toBe(500);
+    expect(call.mock.calls.filter(([method]) => method === "File.getList").map(([, input]) => input))
+      .toEqual([expect.objectContaining({ page: 1, page_size: 500 }), expect.objectContaining({ page: 2, page_size: 500 })]);
+    expect(db.getRemoteNodes()).toHaveLength(505);
+    db.close();
+  });
+
+  it("retries an inconsistent count from page one without publishing or mixing partial scans", async () => {
+    const { db, call, indexer, setVersion } = await harness(2);
+    await indexer.update();
+    const snapshot = db.getRemoteNodes(); const cursor = db.getCursor("account");
+    setVersion("17634529471902969"); call.mockClear();
+    let scans = 0;
+    call.mockImplementation(async (method, input) => {
+      if (method === "User.getVersion") return { ver: "17634529471902969" };
+      expect(input.page).toBe(1);
+      expect(db.getRemoteNodes()).toEqual(snapshot); expect(db.getCursor("account")).toEqual(cursor);
+      scans++;
+      return { node_list: [{ nid: scans === 1 ? "discarded" : "final", name: scans === 1 ? "discarded.md" : "final.md", type: 0 }],
+        total: scans === 1 ? 2 : 1, has_next_page: false };
+    });
+    await indexer.update();
+    expect(scans).toBe(2);
+    expect(db.getRemoteNodes().map(node => node.nid)).toEqual(["final"]);
+    expect(db.getCursor("account")?.snapshotComplete).toBe(true);
+    db.close();
+  });
+
+  it.each([0, 1, 50])("accepts explicit page boundaries after three count retries (reported total %s)", async total => {
+    const { db, call, indexer } = await harness(0);
+    const requests: number[] = [];
+    call.mockImplementation(async (method, input) => {
+      if (method === "User.getVersion") return { ver: "1" };
+      const page = Number(input.page); requests.push(page);
+      // A server may cap page size below the requested 200 items.
+      return { node_list: [{ nid: `f${page}`, name: `file${page}.md`, type: 0 }], total, has_next_page: page < 2 };
+    });
+    await indexer.update();
+    expect(requests).toEqual([1, 2, 1, 2, 1, 2, 1, 2]);
+    expect(db.getRemoteNodes().map(node => node.nid).sort()).toEqual(["f1", "f2"]);
+    expect(indexer.failures).toEqual([]);
+    expect(db.getCursor("account")?.snapshotComplete).toBe(true);
+    db.close();
+  });
+
+  it("retries changing totals within a listing then accepts the actual pages", async () => {
+    const { db, call, indexer } = await harness(0);
+    let scans = 0;
+    call.mockImplementation(async (method, input) => {
+      if (method === "User.getVersion") return { ver: "1" };
+      const page = Number(input.page); if (page === 1) scans++;
+      return { node_list: [{ nid: `f${page}`, name: `file${page}.md`, type: 0 }], total: page,
+        has_next_page: page < 2 };
+    });
+    await indexer.update();
+    expect(scans).toBe(4); expect(db.getRemoteNodes()).toHaveLength(2);
+    db.close();
+  });
+
+  it("uses an empty terminal page when only total metadata is available and overreported", async () => {
+    const { db, call, indexer } = await harness(0);
+    const requests: number[] = [];
+    call.mockImplementation(async (method, input) => {
+      if (method === "User.getVersion") return { ver: "1" };
+      const page = Number(input.page); requests.push(page);
+      return { node_list: page === 1 ? [{ nid: "f1", name: "file.md", type: 0 }] : [], total: 3 };
+    });
+    await indexer.update();
+    expect(requests).toEqual([1, 2, 1, 2, 1, 2, 1, 2]);
+    expect(db.getRemoteNodes().map(node => node.nid)).toEqual(["f1"]);
+    db.close();
+  });
+
+  it("does not retry a normal empty directory", async () => {
+    const { db, call, indexer } = await harness(0);
+    await indexer.update();
+    expect(call.mock.calls.filter(([method]) => method === "File.getList")).toHaveLength(1);
+    expect(db.getCursor("account")?.snapshotComplete).toBe(true);
+    db.close();
+  });
+
+  it("preserves the complete snapshot if a count retry encounters a network error", async () => {
+    const { db, call, indexer } = await harness(1);
+    await indexer.update();
+    const snapshot = db.getRemoteNodes(); const cursor = db.getCursor("account");
+    let scans = 0;
+    call.mockImplementation(async method => {
+      if (method === "User.getVersion") return { ver: "99" };
+      if (++scans === 2) throw new Error("network unavailable");
+      return { node_list: [], total: 3, has_next_page: false };
+    });
+    await expect(indexer.rebuild()).rejects.toThrow("network unavailable");
+    expect(scans).toBe(2);
+    expect(db.getRemoteNodes()).toEqual(snapshot); expect(db.getCursor("account")).toEqual(cursor);
+    db.close();
+  });
+
+  it("honors cancellation between count retries without publishing a partial snapshot", async () => {
+    const { db, call, indexer } = await harness(1);
+    await indexer.update();
+    const snapshot = db.getRemoteNodes(); const cursor = db.getCursor("account");
+    let scans = 0; let stop = false;
+    call.mockImplementation(async method => {
+      if (method === "User.getVersion") { if (scans === 1) stop = true; return { ver: "99" }; }
+      scans++;
+      return { node_list: [], total: 3, has_next_page: false };
+    });
+    const interrupted = new RemoteIndexer({ call } as never, db, "account", 200, { remoteRoot: "/Bound/",
+      check: () => { if (stop) throw new Error("stopped"); } });
+    await expect(interrupted.rebuild()).rejects.toThrow("stopped");
+    expect(scans).toBe(1);
+    expect(db.getRemoteNodes()).toEqual(snapshot); expect(db.getCursor("account")).toEqual(cursor);
     db.close();
   });
 

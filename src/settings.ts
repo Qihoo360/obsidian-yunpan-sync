@@ -1,6 +1,13 @@
 import { deviceNameValidationError, MAX_DEVICE_NAME_LENGTH } from "./domain/device-name.js";
 
 export type SyncMode = "manual" | "automatic" | "scheduled";
+export type SyncStrategy =
+  | "two-way"
+  | "send-only"
+  | "send-only-overwrite-remote"
+  | "receive-only"
+  | "receive-only-restore-local";
+export type ConflictStrategy = "clean-merge" | "merge-with-markers" | "local-wins" | "remote-wins";
 export type Environment = "production";
 export const FILE_SIZE_MB = 1024 * 1024;
 export const MOBILE_FILTER_VERSION = 1;
@@ -59,6 +66,8 @@ export interface PluginSettings {
   remoteRootSelected?: boolean;
   accountDirectories?: Record<string, string>;
   mode: SyncMode;
+  syncStrategy: SyncStrategy;
+  conflictStrategy: ConflictStrategy;
   intervalMinutes: number;
   paused: boolean;
   deviceId: string;
@@ -81,6 +90,8 @@ export const DEFAULT_SETTINGS: PluginSettings = {
   remoteRootSelected: false,
   accountDirectories: {},
   mode: "automatic",
+  syncStrategy: "two-way",
+  conflictStrategy: "clean-merge",
   intervalMinutes: 30,
   paused: false,
   deviceId: "",
@@ -125,6 +136,10 @@ export function normalizeSettings(input: Partial<PluginSettings> | null | undefi
   const environment = "production" as const;
   const mode: SyncMode = ["manual", "automatic", "scheduled"].includes(input?.mode ?? "")
     ? input!.mode! : "automatic";
+  const syncStrategy: SyncStrategy = ["two-way", "send-only", "send-only-overwrite-remote", "receive-only", "receive-only-restore-local"]
+    .includes(input?.syncStrategy ?? "") ? input!.syncStrategy! : DEFAULT_SETTINGS.syncStrategy;
+  const conflictStrategy: ConflictStrategy = ["clean-merge", "merge-with-markers", "local-wins", "remote-wins"]
+    .includes(input?.conflictStrategy ?? "") ? input!.conflictStrategy! : DEFAULT_SETTINGS.conflictStrategy;
   const intervalMinutes = normalizeScheduledInterval(input?.intervalMinutes);
   const excludedExtensions = typeof input?.excludedExtensions === "string" ? input.excludedExtensions : "";
   const persistedRules = normalizeFilterRules(input?.filterRules);
@@ -163,6 +178,8 @@ export function normalizeSettings(input: Partial<PluginSettings> | null | undefi
     deviceName,
     environment,
     mode,
+    syncStrategy,
+    conflictStrategy,
     intervalMinutes,
     accountDirectories: Object.fromEntries(Object.entries(input?.accountDirectories ?? {}).filter(
       ([key, path]) => key.length < 256 && typeof path === "string" && path.startsWith("/"))),

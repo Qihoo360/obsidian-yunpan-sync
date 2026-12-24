@@ -12,6 +12,17 @@ import { TransferList } from "./transfer-list.js";
 import { SkippedFilesList } from "./skipped-files.js";
 import { renderIgnoreFileAction } from "./failed-record-action.js";
 import { formatDisplayPath, pathDisplayAttributes } from "./path-display.js";
+import { trackModalViewport } from "./modal-viewport.js";
+import type { ConflictStrategy, SyncStrategy } from "../settings.js";
+import {
+  CONFLICT_STRATEGY_LABELS,
+  SYNC_POLICY_BASIS,
+  SYNC_POLICY_DESCRIPTIONS,
+  SYNC_POLICY_RISK,
+  SYNC_STRATEGY_LABELS,
+  confirmButtonLabel,
+  conflictStrategyDescription,
+} from "../domain/sync-policy-copy.js";
 
 export interface SyncModalOwner {
   app: App;
@@ -31,6 +42,271 @@ export interface SyncModalOwner {
   retrySkippedPath(path: string): Promise<void>;
   ignoreSkippedPath(path: string): Promise<void>;
   resolveSyncRestriction?(): Promise<void>;
+}
+
+
+export type SyncSelectionScope = "once" | "settings";
+
+export interface SyncSelection {
+  syncStrategy: SyncStrategy;
+  conflictStrategy: ConflictStrategy;
+  /** Manual selections can be limited to the current run. Older callers default to settings. */
+  scope?: SyncSelectionScope;
+}
+
+export type SyncSelectionContext = "manual" | "initial";
+
+export interface SyncPolicyModalOwner {
+  app: App;
+}
+
+export class SyncPolicyModal extends Modal {
+  private resolve?: (selection: SyncSelection | undefined) => void;
+  private stopViewport?: () => void;
+  private syncStrategy: SyncStrategy;
+  private conflictStrategy: ConflictStrategy;
+  private selectionScope: SyncSelectionScope = "settings";
+
+  constructor(
+    owner: SyncPolicyModalOwner,
+    initial: SyncSelection,
+    private readonly remoteRoot: string,
+    private readonly context: SyncSelectionContext,
+  ) {
+    super(owner.app);
+    this.syncStrategy = initial.syncStrategy;
+    this.conflictStrategy = initial.conflictStrategy;
+    this.selectionScope = initial.scope ?? "settings";
+  }
+
+  choose(): Promise<SyncSelection | undefined> {
+    return new Promise((resolve) => {
+      this.resolve = resolve;
+      this.open();
+    });
+  }
+
+  private finish(selection: SyncSelection | undefined): void {
+    const resolve = this.resolve;
+    this.resolve = undefined;
+    this.close();
+    resolve?.(selection);
+  }
+
+  onClose(): void {
+    this.stopViewport?.();
+    this.stopViewport = undefined;
+    this.resolve?.(undefined);
+    this.resolve = undefined;
+  }
+
+  onOpen(): void {
+    this.modalEl.addClass("yunpan-sync-modal", "yunpan-sync-policy-modal");
+    this.stopViewport = trackModalViewport(this.modalEl);
+    this.render();
+  }
+
+  private render(): void {
+    this.contentEl.empty();
+    const scroll = this.contentEl.createDiv({ cls: "yunpan-sync-policy-scroll" });
+    scroll.createEl("h2", { text: "同步确认" });
+    scroll.createDiv({
+      text: `远程目录：${this.remoteRoot || "/"}`,
+      cls: "yunpan-sync-policy-remote-root",
+    });
+
+    const body = scroll.createDiv({ cls: "yunpan-sync-policy-columns" });
+    const choices = body.createDiv({ cls: "yunpan-sync-policy-choices" });
+    this.renderChoiceGroup(choices, "同步方式", Object.entries(SYNC_STRATEGY_LABELS) as [SyncStrategy, string][], this.syncStrategy,
+      value => { this.syncStrategy = value; this.render(); });
+    if (this.syncStrategy === "two-way") {
+      this.renderChoiceGroup(choices, "冲突处理", Object.entries(CONFLICT_STRATEGY_LABELS) as [ConflictStrategy, string][], this.conflictStrategy,
+        value => { this.conflictStrategy = value; this.render(); });
+      choices.createDiv({
+        text: "合并策略仅适用于支持合并的文件。",
+        cls: "setting-item-description yunpan-sync-policy-conflict",
+      });
+      if (this.conflictStrategy === "merge-with-markers") choices.createDiv({
+        text: "自动合并只处理可安全识别的 UTF-8 文本；二进制文件仍使用冲突副本流程。",
+        cls: "setting-item-description yunpan-sync-policy-conflict",
+      });
+    }
+
+    const details = body.createDiv({ cls: "yunpan-sync-policy-details" });
+    const policy = SYNC_POLICY_DESCRIPTIONS[this.syncStrategy];
+    details.createEl("h3", { text: "同步规则" });
+    const rules = this.syncStrategy === "two-way"
+      ? policy.rules.map((rule, index) => index === 2
+        ? { ...rule, handling: CONFLICT_STRATEGY_LABELS[this.conflictStrategy] }
+        : rule)
+      : policy.rules;
+    this.renderPolicyTable(details, policy, rules);
+
+    const explanation = scroll.createDiv({ cls: "yunpan-sync-policy-explanation" });
+    if (policy.warning) explanation.createDiv({ text: policy.warning, cls: "yunpan-sync-policy-warning" });
+    explanation.createDiv({ text: SYNC_POLICY_BASIS, cls: "setting-item-description yunpan-sync-policy-basis" });
+    explanation.createDiv({
+      text: "“保留”或“跳过”不会标记为已同步，下次仍会按照同步记录重新判断。",
+      cls: "setting-item-description yunpan-sync-policy-retain-note",
+    });
+    explanation.createDiv({ text: SYNC_POLICY_RISK, cls: "yunpan-sync-policy-risk" });
+
+    const footer = this.contentEl.createDiv({ cls: "yunpan-sync-modal-footer yunpan-sync-policy-footer" });
+    if (this.context === "manual") {
+      const scope = footer.createDiv({ cls: "yunpan-sync-policy-scope" });
+      this.renderScopeChoice(scope, "本次生效", "once");
+      this.renderScopeChoice(scope, "同步设置", "settings");
+    }
+    const buttons = footer.createDiv({ cls: "yunpan-sync-policy-actions" });
+    buttons.createEl("button", { text: "取消" }).addEventListener("click", () => this.finish(undefined));
+    const confirm = buttons.createEl("button", { text: confirmButtonLabel(this.syncStrategy, this.context), cls: "mod-cta" });
+    confirm.addEventListener("click", () => this.finish({
+      syncStrategy: this.syncStrategy, conflictStrategy: this.conflictStrategy,
+      scope: this.context === "manual" ? this.selectionScope : "settings",
+    }));
+  }
+
+  private renderPolicyTable(
+    parent: HTMLElement,
+    policy: typeof SYNC_POLICY_DESCRIPTIONS[SyncStrategy],
+    rules = policy.rules,
+  ): void {
+    const table = parent.createEl("table", { cls: "yunpan-sync-policy-table" });
+    const head = table.createEl("thead").createEl("tr");
+    head.createEl("th", { text: "情况" });
+    head.createEl("th", { text: "本次处理" });
+    const rows = table.createEl("tbody");
+    for (const rule of rules) {
+      const row = rows.createEl("tr");
+      row.createEl("td", { text: rule.situation });
+      row.createEl("td", { text: rule.handling });
+    }
+  }
+
+  private renderScopeChoice(parent: HTMLElement, label: string, scope: SyncSelectionScope): void {
+    const row = parent.createEl("label", { cls: "yunpan-sync-policy-scope-option" });
+    const input = row.createEl("input", { type: "radio" });
+    input.name = "同步范围";
+    input.value = scope;
+    input.checked = this.selectionScope === scope;
+    input.addEventListener("change", () => { if (input.checked) { this.selectionScope = scope; this.render(); } });
+    row.createSpan({ text: label });
+  }
+
+  private renderChoiceGroup<T extends SyncStrategy | ConflictStrategy>(
+    parent: HTMLElement,
+    title: string,
+    options: readonly [T, string][],
+    selected: T,
+    onChange: (value: T) => void,
+  ): void {
+    const group = parent.createDiv({ cls: "yunpan-sync-policy-choice-group" });
+    group.createEl("h3", { text: title });
+    for (const [value, label] of options) {
+      const row = group.createEl("label", { cls: "yunpan-sync-policy-choice" });
+      row.toggleClass("is-selected", value === selected);
+      const input = row.createEl("input", { type: "radio" });
+      input.name = title;
+      input.value = value;
+      input.checked = value === selected;
+      input.addEventListener("change", () => { if (input.checked) onChange(value); });
+      row.createSpan({ text: label });
+    }
+  }
+}
+
+/** The settings page confirmation is intentionally separate from manual sync selection. */
+export class SyncPolicyConfirmModal extends Modal {
+  private resolve?: (confirmed: boolean | undefined) => void;
+
+  constructor(owner: SyncPolicyModalOwner, private readonly strategy: SyncStrategy) {
+    super(owner.app);
+  }
+
+  confirm(): Promise<boolean | undefined> {
+    return new Promise((resolve) => {
+      this.resolve = resolve;
+      this.open();
+    });
+  }
+
+  private finish(confirmed: boolean | undefined): void {
+    const resolve = this.resolve;
+    this.resolve = undefined;
+    this.close();
+    resolve?.(confirmed);
+  }
+
+  onClose(): void {
+    this.resolve?.(undefined);
+    this.resolve = undefined;
+  }
+
+  onOpen(): void {
+    this.modalEl.addClass("yunpan-sync-modal", "yunpan-sync-policy-confirm-modal");
+    this.contentEl.empty();
+    this.contentEl.createEl("h2", { text: "确认同步策略" });
+    const policy = SYNC_POLICY_DESCRIPTIONS[this.strategy];
+    this.contentEl.createEl("h3", { text: policy.title, cls: "yunpan-sync-policy-confirm-title" });
+    const table = this.contentEl.createEl("table", { cls: "yunpan-sync-policy-table" });
+    const head = table.createEl("thead").createEl("tr");
+    head.createEl("th", { text: "情况" });
+    head.createEl("th", { text: "本次处理" });
+    const rows = table.createEl("tbody");
+    for (const rule of policy.rules) {
+      const row = rows.createEl("tr");
+      row.createEl("td", { text: rule.situation });
+      row.createEl("td", { text: rule.handling });
+    }
+    if (policy.warning) this.contentEl.createDiv({ text: policy.warning, cls: "yunpan-sync-policy-warning" });
+    this.contentEl.createDiv({ text: policy.suitability, cls: "setting-item-description yunpan-sync-policy-confirm-suitability" });
+    const footer = this.contentEl.createDiv({ cls: "yunpan-sync-modal-footer yunpan-sync-policy-confirm-footer" });
+    footer.createEl("button", { text: "取消" }).addEventListener("click", () => this.finish(undefined));
+    footer.createEl("button", { text: "确认", cls: "mod-cta" }).addEventListener("click", () => this.finish(true));
+  }
+}
+
+/** Conflict strategy changes use their own small settings confirmation. */
+export class ConflictPolicyConfirmModal extends Modal {
+  private resolve?: (confirmed: boolean | undefined) => void;
+
+  constructor(owner: SyncPolicyModalOwner, private readonly strategy: ConflictStrategy) {
+    super(owner.app);
+  }
+
+  confirm(): Promise<boolean | undefined> {
+    return new Promise((resolve) => {
+      this.resolve = resolve;
+      this.open();
+    });
+  }
+
+  private finish(confirmed: boolean | undefined): void {
+    const resolve = this.resolve;
+    this.resolve = undefined;
+    this.close();
+    resolve?.(confirmed);
+  }
+
+  onClose(): void {
+    this.resolve?.(undefined);
+    this.resolve = undefined;
+  }
+
+  onOpen(): void {
+    this.modalEl.addClass("yunpan-sync-modal", "yunpan-conflict-policy-confirm-modal");
+    this.contentEl.empty();
+    this.contentEl.createEl("h2", { text: "确认冲突策略" });
+    this.contentEl.createEl("h3", { text: CONFLICT_STRATEGY_LABELS[this.strategy], cls: "yunpan-conflict-policy-confirm-title" });
+    this.contentEl.createDiv({ text: conflictStrategyDescription(this.strategy), cls: "setting-item-description" });
+    if (this.strategy === "merge-with-markers") this.contentEl.createDiv({
+      text: "自动合并只处理可安全识别的 UTF-8 文本；二进制文件仍使用冲突副本流程。",
+      cls: "setting-item-description",
+    });
+    const footer = this.contentEl.createDiv({ cls: "yunpan-sync-modal-footer" });
+    footer.createEl("button", { text: "取消" }).addEventListener("click", () => this.finish(undefined));
+    footer.createEl("button", { text: "确认", cls: "mod-cta" }).addEventListener("click", () => this.finish(true));
+  }
 }
 
 export class SyncProgressModal extends Modal {
@@ -258,7 +534,7 @@ export class SyncTaskPreviewModal extends Modal {
   private searchTimer?: number;
 
   constructor(owner: SyncModalOwner, private readonly tasks: readonly SyncTask[], private readonly remoteRoot: string,
-    private readonly initial = false) {
+    private readonly initial = false, private readonly syncStrategy = "two-way") {
     super(owner.app);
     this.selected = new Set(tasks.map((task) => task.id));
   }
@@ -270,12 +546,20 @@ export class SyncTaskPreviewModal extends Modal {
   private countdownTimer?: number;
   cancel(): void { this.finish(undefined); }
 
+  private strategyDescription(): string {
+    if (this.syncStrategy === "send-only") return "仅发送本地变化";
+    if (this.syncStrategy === "send-only-overwrite-remote") return "以本地目录为准并覆盖云端";
+    if (this.syncStrategy === "receive-only") return "仅接收云端变化";
+    if (this.syncStrategy === "receive-only-restore-local") return "以云端目录为准并还原本地";
+    return "双向同步";
+  }
+
   onOpen(): void {
     this.modalEl.addClass("yunpan-sync-modal", "yunpan-sync-task-modal");
     this.contentEl.empty();
     this.contentEl.createEl("h2", { text: this.initial ? "确认首次同步" : "同步任务列表" });
     if (this.initial) this.contentEl.createEl("p", {
-      text: `当前笔记库将与云端 ${this.remoteRoot} 双向同步。同名文件若两端内容不同，将保留本地冲突副本，并以云端版本作为原文件。10 秒后将按当前勾选项自动开始；不想同步请点击取消。`,
+      text: `当前笔记库将与云端 ${this.remoteRoot} ${this.strategyDescription()}。覆盖策略会删除另一侧多出的文件，请确认任务列表中的删除范围。10 秒后将按当前勾选项自动开始；不想同步请点击取消。`,
       cls: "setting-item-description yunpan-sync-task-description",
     });
     const toolbar = this.contentEl.createDiv({ cls: "yunpan-sync-task-toolbar" });

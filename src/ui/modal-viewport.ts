@@ -3,6 +3,7 @@ import { dismissKeyboardOnBlankTap } from "./dismiss-keyboard.js";
 /** Keep the modal and its action bar inside the keyboard's visible viewport. */
 export function trackModalViewport(modal: HTMLElement, options: { preserveLayout?: boolean } = {}): () => void {
   const doc = modal.ownerDocument;
+  if (!doc) return () => {};
   const win = doc.defaultView;
   if (!win) return () => {};
   const viewport = win.visualViewport;

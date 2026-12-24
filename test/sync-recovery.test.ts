@@ -5,7 +5,7 @@ import { TaskRunner, isRetryableTaskError } from "../src/sync/task-runner.js";
 import { DownloadCache, DownloadCacheError, discardDownloads } from "../src/transfer/download-cache.js";
 import { DownloadMachine } from "../src/transfer/download.js";
 import { cloudFileHashes } from "../src/transfer/hashes.js";
-import { OpenApiClient, OpenApiError } from "../src/net/openapi-client.js";
+import { CloudIdentityUnavailableError, OpenApiClient, OpenApiError } from "../src/net/openapi-client.js";
 import { RequestScheduler } from "../src/net/request-scheduler.js";
 import { classifySyncError } from "../src/sync/error-guidance.js";
 
@@ -65,6 +65,21 @@ describe("durable synchronization recovery", () => {
     expect(upload).toHaveBeenCalledTimes(2);
     expect(waiting).toHaveBeenCalled();
     expect(() => runner.assertSettled()).not.toThrow();
+  });
+
+  it("defers a 314 task without counting it as a permanent failure", async () => {
+    const db = await database();
+    db.enqueue({ id: "file", kind: "upload", path: "a.md", payload: {} });
+    const unavailable = vi.fn();
+    const runner = new TaskRunner(db, {
+      upload: async () => { throw new CloudIdentityUnavailableError("trace-314"); },
+    }, { onCloudUnavailable: unavailable });
+
+    await runner.drain();
+
+    expect(unavailable).toHaveBeenCalledOnce();
+    expect(db.listPendingTasks()[0]).toMatchObject({ state: "queued", lastError: "云端暂时不可用，等待重试" });
+    expect(db.listFailedTasks()).toEqual([]);
   });
 
   it("can stop during retry backoff without spending another attempt", async () => {

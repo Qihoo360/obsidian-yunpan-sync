@@ -4,6 +4,7 @@ export interface ProductLinks {
   renewal: string;
   capacity: string;
   officialSite: string;
+  groupChat: string;
   download: string;
 }
 
@@ -18,6 +19,7 @@ const LINKS: Readonly<Record<Environment, Readonly<ProductLinks>>> = {
     renewal: "https://www.yunpan.com/file/index?default_show_renew=1",
     capacity: "https://www.yunpan.com/mapp/pay",
     officialSite: "https://www.yunpan.com/",
+    groupChat: "https://www.yunpan.com/v2/ai/joinus",
     download: DOWNLOAD_URL,
   },
 };
