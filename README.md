@@ -6,6 +6,10 @@
 </p>
 
 <p align="center">
+  <img src="docs/images/cloud-drive-logo.png" alt="360AI Cloud Disk" width="499">
+</p>
+
+<p align="center">
   <strong>在 Obsidian Desktop 与 360AI 云盘之间可靠地双向同步整个笔记库。</strong><br>
   <em>Reliable two-way synchronization between Obsidian Desktop and 360AI Cloud Disk.</em>
 </p>

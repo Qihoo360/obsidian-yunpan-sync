@@ -5,3 +5,5 @@ coverage/
 .DS_Store
 .public-sync.json
 /docs/changes/
+.codegraph/
+.wiscode/
