@@ -1,4 +1,5 @@
 import { SyncDatabase, type SyncTask, type TaskKind } from "../storage/database.js";
+import { saveFailure, storageFailure, type StorageError } from "../storage/errors.js";
 import { CloudIdentityUnavailableError, OpenApiError } from "../net/openapi-client.js";
 import { syncRestrictionError } from "./quota.js";
 import { TaskSkippedError } from "./file-policy.js";
@@ -15,7 +16,7 @@ export class StaleTaskError extends Error {
  * name, permission, quota, or local mutation will not become valid by waiting. */
 export function isRetryableTaskError(error: unknown): boolean {
   // Cache recovery already retried once; avoid another eight repair cycles.
-  if (error instanceof DownloadCacheError) return false;
+  if (error instanceof DownloadCacheError || storageFailure(error)) return false;
   if (error instanceof OpenApiError) {
     if (error.status !== undefined) return error.status === 429 || error.status >= 500;
     if (error.errno !== undefined && error.errno >= 400 && error.errno < 500) return false;
@@ -54,6 +55,7 @@ export class TaskRunner {
   private readonly shouldCancel: () => boolean;
   private readonly concurrency: number;
   private stopped = false;
+  private storageError?: StorageError;
   private skipped = 0;
   private readonly options: TaskRunnerOptions;
 
@@ -68,14 +70,32 @@ export class TaskRunner {
     this.maxAttempts = options.maxAttempts ?? 8;
     this.kinds = options.kinds;
     this.propagateErrors = options.propagateErrors ?? false;
-    this.checkpoint = options.checkpoint ?? (async () => undefined);
+    this.checkpoint = async () => {
+      if (this.storageError) throw this.storageError;
+      try { await options.checkpoint?.(); }
+      catch (error) {
+        this.stopped = true;
+        this.storageError ??= saveFailure(error);
+        throw this.storageError;
+      }
+    };
     this.shouldCancel = options.shouldCancel ?? (() => false);
     this.concurrency = Math.max(1, Math.min(32, Math.floor(options.concurrency ?? 1)));
   }
 
   async runOne(): Promise<boolean> {
+    if (this.storageError) throw this.storageError;
     if (this.stopped || this.shouldCancel()) return false;
-    const task = this.database.claimNextRunnableTask(this.now(), this.kinds, this.options.dependencies, this.options.taskIds);
+    let task: SyncTask | undefined;
+    try {
+      task = this.database.claimNextRunnableTask(this.now(), this.kinds, this.options.dependencies, this.options.taskIds);
+    } catch (error) {
+      // The claim runs before the first await. Stop siblings before they can
+      // claim or dispatch a second task against the same broken table.
+      this.storageError = storageFailure(error);
+      if (this.storageError) this.stopped = true;
+      throw this.storageError ?? error;
+    }
     if (!task) return false;
     const execute = this.executors[task.kind];
     if (!execute) {
@@ -87,12 +107,21 @@ export class TaskRunner {
     }
     try {
       await this.checkpoint();
+      if (this.storageError) throw this.storageError;
       await execute(task);
       this.database.completeTask(task.id);
       this.options.onTaskSettled?.(task, "completed");
       
       await this.checkpoint();
     } catch (error) {
+      // A failed checkpoint says nothing about the outcome of a remote write.
+      // Keep completed tasks done and reconcile interrupted tasks on resume.
+      const failure = this.storageError ?? storageFailure(error);
+      if (failure) {
+        this.stopped = true;
+        this.storageError = failure;
+        throw failure;
+      }
       if (error instanceof StaleTaskError) {
         // A stale snapshot is recoverable. Leave the task queued for the next
         // scan, stop this batch, and never turn it into a permanent failure.
@@ -161,6 +190,7 @@ export class TaskRunner {
     };
     while (true) {
       const outcomes = await Promise.allSettled(Array.from({ length: this.concurrency }, () => worker()));
+      if (this.storageError) throw this.storageError;
       const failure = outcomes.find((outcome): outcome is PromiseRejectedResult => outcome.status === "rejected");
       if (failure) throw failure.reason;
       if (!this.options.waitForRetries || this.stopped || this.shouldCancel() || reserved >= limit) break;

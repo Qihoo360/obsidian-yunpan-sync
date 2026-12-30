@@ -55,6 +55,71 @@ function adapterFixture() {
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
 
 describe("durable synchronization recovery", () => {
+  it("stops all workers if claiming a task reveals a corrupt table", async () => {
+    const db = await database();
+    db.enqueue({ id: "a", kind: "upload", path: "a.md", payload: {} });
+    const claim = vi.spyOn(db, "claimNextRunnableTask").mockImplementationOnce(() => {
+      throw new Error("database disk image is malformed");
+    });
+    const upload = vi.fn(async () => {});
+    const runner = new TaskRunner(db, { upload }, { concurrency: 3 });
+    await expect(runner.drain()).rejects.toMatchObject({ kind: "corrupt" });
+    expect(claim).toHaveBeenCalledOnce();
+    expect(upload).not.toHaveBeenCalled();
+  });
+
+  it("does not treat remote disk failures as corruption of the local database", () => {
+    const error = new OpenApiError("database disk image is malformed", 12345, "trace", 503);
+    expect(classifySyncError(error).category).not.toBe("database");
+    expect(isRetryableTaskError(error)).toBe(true);
+  });
+
+  it.each(["database disk image is malformed", "file is not a database", "SQLITE_CORRUPT", "SQLITE_NOTADB"])(
+    "reports %s as local database corruption without retry", message => {
+      expect(classifySyncError(new Error(message))).toMatchObject({ category: "database", title: "本地同步数据库损坏" });
+      expect(isRetryableTaskError(new Error(message))).toBe(false);
+    });
+
+  it.each([1, 2])("stops the batch on checkpoint %i without repeating completed work", async failAt => {
+    const db = await database();
+    for (const id of ["a", "b"]) db.enqueue({ id, kind: "upload", path: id, payload: {} });
+    const upload = vi.fn(async () => {});
+    let saves = 0;
+    const runner = new TaskRunner(db, { upload }, { waitForRetries: true, retryDelay: () => 0,
+      checkpoint: async () => { if (++saves === failAt) throw new Error("write failed"); } });
+    await expect(runner.drain()).rejects.toThrow("write failed");
+    expect(saves).toBe(failAt);
+    expect(upload).toHaveBeenCalledTimes(failAt - 1);
+    expect(db.listFailedTasks()).toEqual([]);
+    db.recoverInterruptedTasks();
+    expect(db.listPendingTasks().map(task => task.id)).toEqual(failAt === 1 ? ["a", "b"] : ["b"]);
+  });
+
+  it.each(["ENOSPC", "database disk image is malformed"])("halts on %s during execution", async message => {
+    const db = await database();
+    db.enqueue({ id: "file", kind: "upload", path: "a.md", payload: {} });
+    const upload = vi.fn().mockRejectedValue(new Error(message));
+    const runner = new TaskRunner(db, { upload }, { waitForRetries: true, retryDelay: () => 0 });
+    await expect(runner.drain()).rejects.toThrow(message);
+    expect(upload).toHaveBeenCalledOnce();
+    expect(isRetryableTaskError(new Error(message))).toBe(false);
+    expect(db.listFailedTasks()).toEqual([]);
+  });
+
+  it("stops other workers still waiting for the initial checkpoint after a storage error", async () => {
+    const db = await database();
+    for (const id of ["a", "b", "c"]) db.enqueue({ id, kind: "upload", path: id, payload: {} });
+    const upload = vi.fn(async () => {});
+    const checkpoint = vi.fn(async () => { await new Promise(resolve => setTimeout(resolve, 5)); })
+      .mockRejectedValueOnce(new Error("ENOSPC"));
+    const runner = new TaskRunner(db, { upload }, { checkpoint, concurrency: 2 });
+    await expect(runner.drain()).rejects.toMatchObject({ kind: "space" });
+    expect(upload).not.toHaveBeenCalled();
+    expect(checkpoint).toHaveBeenCalledTimes(2);
+    expect(db.recoverInterruptedTasks()).toBe(2);
+    expect(db.taskCounts().queued).toBe(3);
+  });
+
   it("waits for a delayed retry and finishes without a queued-task error", async () => {
     const db = await database();
     db.enqueue({ id: "file", kind: "upload", path: "a.md", payload: {} });

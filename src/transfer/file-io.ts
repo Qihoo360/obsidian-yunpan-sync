@@ -53,7 +53,7 @@ function loadNodeModules(): Promise<NodeModules> {
 }
 
 /** Node is loaded only on desktop, and never by the mobile adapter. */
-async function desktopPath(adapter: DataAdapter, path: string): Promise<string | undefined> {
+export async function desktopFile(adapter: DataAdapter, path: string) {
   const getBasePath = (adapter as DataAdapter & { getBasePath?: () => string }).getBasePath;
   if (!Platform.isDesktopApp || !getBasePath) return undefined;
   const { fs, paths } = await loadNodeModules();
@@ -64,14 +64,13 @@ async function desktopPath(adapter: DataAdapter, path: string): Promise<string |
   if (relative === ".." || relative.startsWith(`..${paths.sep}`) || paths.isAbsolute(relative)) {
     throw new Error("File path escapes the vault root");
   }
-  return paths.join(parent, paths.basename(candidate));
+  return { fs, paths, root, target: paths.join(parent, paths.basename(candidate)) };
 }
 
 export async function openDesktopSource(adapter: DataAdapter, path: string): Promise<BinarySource | undefined> {
-  const target = await desktopPath(adapter, path);
-  if (!target) return undefined;
-  const { fs, paths } = await loadNodeModules();
-  const root = await fs.realpath((adapter as DataAdapter & { getBasePath(): string }).getBasePath());
+  const desktop = await desktopFile(adapter, path);
+  if (!desktop) return undefined;
+  const { fs, paths, target, root } = desktop;
   const relative = paths.relative(root, await fs.realpath(target));
   if (relative === ".." || relative.startsWith(`..${paths.sep}`) || paths.isAbsolute(relative)) throw new Error("File path escapes the vault root");
   const handle = await fs.open(target, "r");
@@ -99,9 +98,9 @@ export async function openDesktopSource(adapter: DataAdapter, path: string): Pro
 }
 
 export async function openDesktopSink(adapter: DataAdapter, path: string): Promise<(BinarySink & { close(mtime?: number): Promise<void> }) | undefined> {
-  const target = await desktopPath(adapter, path);
-  if (!target) return undefined;
-  const { fs } = await loadNodeModules();
+  const desktop = await desktopFile(adapter, path);
+  if (!desktop) return undefined;
+  const { fs, target } = desktop;
   const handle = await fs.open(target, "wx");
   let closed = false;
   return { write: async bytes => {

@@ -1,4 +1,5 @@
 import type { OpenApiMethod } from "../net/openapi-client.js";
+import type { Checkpoint } from "../storage/database.js";
 import type { StoreClientLike } from "./store-client.js";
 import { assertStoreUrl } from "../net/store-url.js";
 import { hashSource } from "./hashes.js";
@@ -46,7 +47,7 @@ export interface TransferProgress {
 export class UploadMachine {
   constructor(private readonly api: Api, private readonly makeStore: (url: string, signal?: AbortSignal) => StoreClientLike,
     private readonly progress?: TransferProgress, private readonly ownerQid: () => string = () => "0",
-    private readonly checkpoint: () => Promise<void> = async () => undefined) {}
+    private readonly checkpoint: Checkpoint = async () => undefined) {}
 
   private async persistProgress(): Promise<void> {
     if (this.progress) await this.checkpoint();
@@ -142,7 +143,8 @@ export class UploadMachine {
         if (input.transferId) this.progress?.completeTransferBlock(input.transferId, block.index);
         completedBytes += block.size;
         input.onProgress?.(completedBytes, size);
-        await this.persistProgress();
+        if (input.transferId && this.progress) await this.checkpoint("block");
+        else await this.persistProgress();
       }
       await check();
       const committed = await store.callJson("Upload.commit", { tid });

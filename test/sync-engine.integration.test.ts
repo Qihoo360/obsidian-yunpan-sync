@@ -334,7 +334,7 @@ class MemoryCloud {
   }
 }
 
-async function harness(paused = false): Promise<{ vault: MemoryVault; cloud: MemoryCloud; engine: SyncEngine; db: SyncDatabase; settings: PluginSettings; statuses: import("../src/sync/engine.js").EngineStatus[] }> {
+async function harness(paused = false, checkpoint?: () => Promise<void>): Promise<{ vault: MemoryVault; cloud: MemoryCloud; engine: SyncEngine; db: SyncDatabase; settings: PluginSettings; statuses: import("../src/sync/engine.js").EngineStatus[] }> {
   const SQL = await initSqlJs({ locateFile: () => "node_modules/sql.js/dist/sql-wasm.wasm" });
   const vault = new MemoryVault();
   const cloud = new MemoryCloud();
@@ -342,7 +342,7 @@ async function harness(paused = false): Promise<{ vault: MemoryVault; cloud: Mem
   const statuses: import("../src/sync/engine.js").EngineStatus[] = [];
   const settings = { ...DEFAULT_SETTINGS, paused, remoteRoot: "/Obsidian/", ownerQid: "42" };
   const engine = new SyncEngine(vault as never, db, cloud.api as never, cloud.uploader as never, cloud.downloader as never,
-    () => settings, "42:vault", (status) => statuses.push(status), undefined, undefined, async () => cloud.quota,
+    () => settings, "42:vault", (status) => statuses.push(status), checkpoint, undefined, async () => cloud.quota,
     { maxAttempts: 1, retryDelay: () => 0 });
   return { vault, cloud, engine, db, settings, statuses };
 }
@@ -353,6 +353,89 @@ async function synchronize(engine: SyncEngine): Promise<void> {
 }
 
 describe("complete in-memory two-way synchronization", () => {
+  it("preserves a confirmed binding's baselines when a restored snapshot lacks its cursor", async () => {
+    const { engine, vault, db, cloud } = await harness();
+    vault.putFile("keep.md", "original");
+    await synchronize(engine);
+    db.clearRemoteIndex("42:vault");
+    const reset = vi.spyOn(db, "resetSyncState");
+    engine.requireReconciliation();
+    vault.putFile("keep.md", "edited locally");
+    await synchronize(engine);
+    expect(reset).not.toHaveBeenCalled();
+    expect(cloud.text("/Obsidian/keep.md")).toBe("edited locally");
+    expect(db.listUnresolvedConflicts()).toEqual([]);
+  });
+
+  it("retains the rescan marker on a local scan failure and consumes it after a clean restart", async () => {
+    const { engine, vault, db, cloud, settings } = await harness();
+    vault.putFile("keep.md", "original");
+    await synchronize(engine);
+    db.requireReconciliation();
+    vi.spyOn(vault.adapter, "list").mockRejectedValueOnce(new Error("test scan interrupted"));
+    await expect(synchronize(engine)).rejects.toThrow("test scan interrupted");
+    expect(db.needsReconciliation()).toBe(true);
+    const SQL = await initSqlJs({ locateFile: () => "node_modules/sql.js/dist/sql-wasm.wasm" });
+    const restored = new SyncDatabase(new SQL.Database(db.export()));
+    const restarted = new SyncEngine(vault as never, restored, cloud.api as never, cloud.uploader as never,
+      cloud.downloader as never, () => settings, "42:vault", () => {}, undefined, undefined, async () => cloud.quota);
+    const publish = vi.spyOn(restored, "publishRemoteSnapshot");
+    await synchronize(restarted);
+    expect(publish).toHaveBeenCalledOnce();
+    expect(restored.needsReconciliation()).toBe(false);
+    await synchronize(restarted);
+    expect(publish).toHaveBeenCalledOnce();
+  });
+
+  it("does not report success or advance the timestamp when the final checkpoint fails", async () => {
+    const checkpoint = vi.fn(async () => {});
+    const { engine, db, statuses } = await harness(false, checkpoint);
+    await synchronize(engine);
+    const previous = db.getLastSuccessfulSync()!;
+    statuses.length = 0;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(previous + 1000);
+    try {
+      checkpoint.mockImplementation(async () => {
+        if (db.getLastSuccessfulSync() !== previous) throw new Error("ENOSPC");
+      });
+      await expect(synchronize(engine)).rejects.toMatchObject({ kind: "space" });
+      expect(statuses.some(status => status.phase === "idle")).toBe(false);
+      expect(db.getLastSuccessfulSync()).toBe(previous);
+      expect(engine.isRunning()).toBe(false);
+    } finally { clock.mockRestore(); }
+  });
+
+  it("reconciles a committed upload on restart when its completion checkpoint failed", async () => {
+    let lastSnapshot: Uint8Array | undefined;
+    let writesAfterUpload = 0;
+    const checkpoint = vi.fn(async () => {});
+    const { engine, vault, db, cloud, settings } = await harness(false, checkpoint);
+    const upload = vi.spyOn(cloud.uploader, "upload");
+    vault.putFile("one.md", "one");
+    checkpoint.mockImplementation(async () => {
+      if (upload.mock.calls.length) {
+        writesAfterUpload++;
+        throw new Error("ENOSPC");
+      }
+      lastSnapshot = db.export();
+    });
+    await expect(synchronize(engine)).rejects.toMatchObject({ kind: "space" });
+    expect(writesAfterUpload).toBe(1);
+    expect(upload).toHaveBeenCalledOnce();
+    expect(db.listPendingTasks()).toEqual([]);
+    const SQL = await initSqlJs({ locateFile: () => "node_modules/sql.js/dist/sql-wasm.wasm" });
+    const reopened = new SyncDatabase(new SQL.Database(lastSnapshot!));
+    expect(reopened.recoverInterruptedTasks()).toBe(1);
+    const restarted = new SyncEngine(vault as never, reopened, cloud.api as never, cloud.uploader as never,
+      cloud.downloader as never, () => settings, "42:vault", () => {}, undefined, undefined, async () => cloud.quota);
+    expect(reopened.needsReconciliation()).toBe(true);
+    await synchronize(restarted);
+    expect(reopened.needsReconciliation()).toBe(false);
+    expect(upload).toHaveBeenCalledOnce();
+    expect(reopened.listPendingTasks()).toEqual([]);
+    expect(reopened.getBase("one.md")).toBeDefined();
+  });
+
   it("keeps the last remote index and baseline when cloud identity is unavailable", async () => {
     const { vault, cloud, engine, db, statuses } = await harness();
     vault.putFile("keep.md", "baseline");

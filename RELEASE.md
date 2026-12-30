@@ -1,5 +1,18 @@
 # 发布说明与检查 / Release notes and checklist
 
+## 1.0.18 — 同步数据库保护与分块传输优化 / Safer sync storage and faster transfers
+
+- 修复桌面端反复保存同步数据库时，旧快照可能堆积在 Windows 回收站并占满磁盘的问题。新快照在同一目录写入、校验并刷新到磁盘后再替换主库。
+- 启动时检查数据库完整性。主库损坏时优先使用有效备份恢复，保留损坏文件，并在下次同步时重新核对两端文件。如果没有可用快照，插件会暂停同步并给出明确提示。
+- 区分磁盘空间不足、数据库损坏、文件被占用或外部修改等错误。保存失败后停止派发新任务，避免自动重放可能已经完成的操作。
+- 跳过无变化的保存，合并并发分块进度。已完成的分块先写入小型进度文件，累计 8 块或遇到关键操作时合并进主库。任务状态、上传凭据、删除、移动、重命名和冲突处理仍保留原有保存时机。
+
+在约 110 MiB 数据库、上传和下载各 19 块的本地模拟测试中，完整快照从 50 次降至 14 次，另有 34 次小型进度写入。合计写入量从 5.38 GiB 降至 1.51 GiB，减少约 72%。实际同步耗时受设备和网络影响。
+
+验证覆盖 50 个测试文件、1,066 项自动化测试，以及 macOS 上使用真实云盘账号的首次同步、重启和增量更新。详见[测试方法与结果](https://github.com/Qihoo360/obsidian-yunpan-sync/blob/1.0.18/docs/sync-performance-verification.md)。
+
+最低支持 Obsidian 1.11.4。手动升级时请先关闭 Obsidian，只替换插件目录中的 `main.js`、`manifest.json` 和 `styles.css`，保留已有设置、数据库及恢复文件。
+
 ## 1.0.17 — 同步策略、恢复机制与移动端适配 / Sync policies, recovery, and mobile UI
 
 - 增加双向同步、仅发送、仅发送覆盖云端、仅接收、仅接收还原本地五种同步策略，以及无冲突合并、带冲突标记、本地优先、服务器优先四种冲突策略。
@@ -155,17 +168,17 @@ Desktop、Android 和 iOS 真实设备验收均已通过，记录见本文末尾
 ```bash
 npm ci --ignore-scripts
 npm run verify
-npm run check:release -- --tag=1.0.12
+npm run check:release -- --tag=1.0.18
 ```
 
 `npm run verify` 包含公开内容检查、测试和生产构建，成功后会生成 `main.js`。
 
 完成下方发布检查后，将本版本提交推送至仓库默认分支，再打开 [创建 GitHub Release](https://github.com/Qihoo360/obsidian-yunpan-sync/releases/new)：
 
-1. 选择包含本次版本修改的提交，创建标签 `1.0.12`，不要添加 `v` 前缀。
-2. Release 标题填写 `1.0.12`，说明使用上方版本说明，并保留实际验证状态和已知限制。
+1. 选择包含本次版本修改的提交，创建标签 `1.0.18`，不要添加 `v` 前缀。
+2. Release 标题填写 `1.0.18`，说明使用上方版本说明，并保留实际验证状态和已知限制。
 3. 将构建自同一提交的 `main.js`、`manifest.json`、`styles.css` 作为独立附件上传，同时附上 `LICENSE` 和 `THIRD_PARTY_NOTICES.md`。
-4. 确认标签、默认分支及附件中的 `manifest.json` 版本均为 `1.0.12`，附件齐全后发布 Release。
+4. 确认标签、默认分支及附件中的 `manifest.json` 版本均为 `1.0.18`，附件齐全后发布 Release。
 
 Obsidian 按 `manifest.json` 的版本号下载同名 GitHub Release 中的安装文件，只有源码或自动生成的源码压缩包不能替代上述附件。
 
@@ -175,7 +188,7 @@ Obsidian 按 `manifest.json` 的版本号下载同名 GitHub Release 中的安�
 2. 在真实 Obsidian Desktop、Android 和 iOS 上分别验收生产账号授权、首次任务确认、双向增删改、冲突、断网恢复和退出登录。模拟测试只验证受控协议；未验证平台不得宣称通过。
 3. 首次使用前备份 Vault。生产迁移会清除旧环境登录态与同步基线，并要求重新登录和确认目录，不删除笔记。
 4. 确认版本更新记录、已知限制和[隐私说明](PRIVACY.md)与本次行为相符，并检查仓库和服务链接可用。
-5. 构建后执行 `npm run check:release -- --tag=1.0.12`。版本标签必须与 manifest 完全一致，不加 `v` 前缀。
+5. 构建后执行 `npm run check:release -- --tag=1.0.18`。版本标签必须与 manifest 完全一致，不加 `v` 前缀。
 6. GitHub Release 上传 `main.js`、`manifest.json`、`styles.css`，同时提供 [LICENSE](LICENSE) 和 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。不上传用户设置、数据库、Token 或构建缓存。
 
 ## 隐私与许可 / Privacy and licensing

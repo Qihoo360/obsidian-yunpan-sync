@@ -2,6 +2,14 @@ import type { BindParams, Database, Statement } from "sql.js";
 import type { SyncSnapshot } from "../domain/planner.js";
 import { normalizeVaultPath } from "../domain/paths.js";
 
+export const DATABASE_VERSION = 2;
+export const BLOCK_BATCH_SIZE = 8;
+
+export type TransferBlock =
+  | { kind: "upload"; taskId: string; index: number }
+  | { kind: "download"; taskId: string; index: number; hash: string; size: number };
+export interface DatabaseRevision { epoch: string; changes: number }
+export type Checkpoint = (mode?: "block") => Promise<void>;
 
 export interface SyncCursor {
   accountKey: string;
@@ -73,13 +81,51 @@ function rowObject<T>(db: Database, sql: string, params: BindParams): T | undefi
 }
 
 export class SyncDatabase {
+  private exports = 0;
+  private blocks: TransferBlock[] = [];
+  readonly initialRevision: DatabaseRevision;
   private transactionDepth = 0;
   private enqueueLookup?: Statement;
   private enqueueInsert?: Statement;
   
 
   constructor(private readonly db: Database) {
+    this.initialRevision = this.revision();
     this.migrate();
+  }
+
+  // total_changes includes prepared statements and rolled-back writes (a
+  // conservative extra save). DDL and migrations also need their own counters.
+  revision(): DatabaseRevision {
+    const [changes, schema, version] = this.db.exec(
+      "SELECT total_changes(), (SELECT schema_version FROM pragma_schema_version), (SELECT user_version FROM pragma_user_version)",
+    )[0]!.values[0]!;
+    return { epoch: `${this.exports}/${schema}/${version}`, changes: Number(changes) };
+  }
+
+  // Only a snapshot with an active transfer needs a progress file. Rotate
+  // its identifier on every full checkpoint, including session replacement.
+  rotateProgressKey(): void {
+    this.db.run("DELETE FROM sync_state WHERE key GLOB 'progress/*'");
+    if (this.db.exec("SELECT 1 FROM transfer_state UNION ALL SELECT 1 FROM download_state LIMIT 1").length) {
+      this.db.run("INSERT INTO sync_state(key,value) VALUES(?,1)", ["progress/" + crypto.randomUUID()]);
+    }
+  }
+
+  progressKey(): string | undefined {
+    const key = this.db.exec("SELECT key FROM sync_state WHERE key GLOB 'progress/*' LIMIT 1")[0]?.values[0]?.[0];
+    return typeof key === "string" ? key : undefined;
+  }
+
+  // Limit retained information even when the database is used without a
+  // persistence layer. Only the first seven changes can be journaled.
+  pendingBlocks(): readonly TransferBlock[] { return this.blocks.slice(); }
+
+  hasBlockSession(block: TransferBlock): boolean {
+    const sql = block.kind === "upload"
+      ? "SELECT 1 FROM transfer_state WHERE task_id=? AND tid<>'' AND COALESCE(final_ticket,'')=''"
+      : "SELECT 1 FROM download_state WHERE task_id=?";
+    return this.db.exec(sql, [block.taskId]).length > 0;
   }
 
   private migrate(): void {
@@ -152,12 +198,14 @@ export class SyncDatabase {
       `);
     }
     if (schemaVersion < 2) {
-      this.db.run(`
-        BEGIN IMMEDIATE;
-        ALTER TABLE conflicts ADD COLUMN metadata TEXT NOT NULL DEFAULT '{}';
-        PRAGMA user_version = 2;
-        COMMIT;
-      `);
+      // A restored SQLite dump can contain the v2 column but lack user_version.
+      this.transaction(() => {
+        const columns = this.db.exec("PRAGMA table_info(conflicts)")[0]?.values ?? [];
+        if (!columns.some(column => column[1] === "metadata")) {
+          this.db.run("ALTER TABLE conflicts ADD COLUMN metadata TEXT NOT NULL DEFAULT '{}'");
+        }
+        this.db.run("PRAGMA user_version = 2");
+      });
     }
     this.db.run("CREATE INDEX IF NOT EXISTS remote_nodes_path_nocase ON remote_nodes(path COLLATE NOCASE)");
     // Preserve the previous successful time before retiring legacy storage.
@@ -210,6 +258,7 @@ export class SyncDatabase {
 
   resetSyncState(): void {
     this.transaction(() => {
+      this.clearReconciliation();
       for (const table of ["cursors", "remote_nodes", "sync_base", "sync_base_content", "tasks", "suppressions", "transfer_blocks", "transfer_state", "download_blocks", "download_state"]) {
         this.db.run(`DELETE FROM ${table}`);
       }
@@ -233,6 +282,7 @@ export class SyncDatabase {
   saveDownloadBlock(taskId: string, index: number, hash: string, size: number): void {
     this.db.run("INSERT OR REPLACE INTO download_blocks VALUES($id,$index,$hash,$size)",
       { $id: taskId, $index: index, $hash: hash, $size: size });
+    if (!this.transactionDepth && this.blocks.length < BLOCK_BATCH_SIZE) this.blocks.push({ kind: "download", taskId, index, hash, size });
   }
 
   clearDownload(taskId: string): void {
@@ -672,6 +722,7 @@ export class SyncDatabase {
   completeTransferBlock(taskId: string, blockIndex: number): void {
     this.db.run(`INSERT INTO transfer_blocks(task_id,block_index,completed) VALUES($id,$index,1)
       ON CONFLICT(task_id,block_index) DO UPDATE SET completed=1`, { $id: taskId, $index: blockIndex });
+    if (!this.transactionDepth && this.blocks.length < BLOCK_BATCH_SIZE) this.blocks.push({ kind: "upload", taskId, index: blockIndex });
   }
 
   clearTransfer(taskId: string): void {
@@ -887,9 +938,25 @@ export class SyncDatabase {
     });
   }
 
-  recoverInterruptedTasks(): number {
+  recoverInterruptedTasks(forceReconciliation = false): number {
     this.db.run("UPDATE tasks SET state='queued',next_run_at=0,last_error=NULL WHERE state='running' OR (state='retry' AND last_error IN ('Interrupted by shutdown','同步已停止'))");
-    return this.db.getRowsModified();
+    const count = this.db.getRowsModified();
+    if (count || forceReconciliation) this.requireReconciliation();
+    return count;
+  }
+
+  // Keep the recovery intent until the remote and local scans have succeeded,
+  // even if the plugin reloads before login or an interrupted run is resumed.
+  requireReconciliation(): void {
+    this.db.run("INSERT OR REPLACE INTO sync_state(key,value) VALUES('needs_reconciliation',1)");
+  }
+
+  needsReconciliation(): boolean {
+    return this.db.exec("SELECT 1 FROM sync_state WHERE key='needs_reconciliation'").length > 0;
+  }
+
+  clearReconciliation(): void {
+    this.db.run("DELETE FROM sync_state WHERE key='needs_reconciliation'");
   }
 
   listTransferTasks(): SyncTask[] {
@@ -1000,7 +1067,11 @@ export class SyncDatabase {
     return row ? Number(row.value) : undefined;
   }
 
-  setLastSuccessfulSync(at: number): void {
+  setLastSuccessfulSync(at: number | undefined): void {
+    if (at === undefined) {
+      this.db.run("DELETE FROM sync_state WHERE key='last_success'");
+      return;
+    }
     if (!Number.isFinite(at) || at < 0) throw new Error("Invalid synchronization timestamp");
     this.db.run("INSERT INTO sync_state(key,value) VALUES('last_success',$at) ON CONFLICT(key) DO UPDATE SET value=excluded.value", { $at: at });
   }
@@ -1013,6 +1084,11 @@ export class SyncDatabase {
     });
   }
 
-  export(): Uint8Array { return this.db.export(); }
+  export(): Uint8Array {
+    // sql.js closes and reopens the connection, resetting total_changes().
+    this.exports++;
+    this.blocks = [];
+    return this.db.export();
+  }
   close(): void { this.db.close(); }
 }

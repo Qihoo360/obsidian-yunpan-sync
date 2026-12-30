@@ -198,6 +198,7 @@ vi.mock("../src/auth/oauth-desktop.js", () => ({
 }));
 
 import YunpanSyncPlugin from "../src/main.js";
+import { StorageError } from "../src/storage/errors.js";
 import { WORKSPACE_FILTER_RULES, WORKSPACE_FILTER_VERSION, DEFAULT_SETTINGS } from "../src/settings.js";
 import { AUTH_SECRET_ID, LEGACY_AUTH_SECRET_ID, MOBILE_PENDING_OAUTH_SECRET_ID } from "../src/auth/secrets.js";
 import { SyncPreflightError } from "../src/sync/quota.js";
@@ -256,11 +257,76 @@ describe("login settings and installation lifecycle", () => {
     plugin.settings.mode = mode;
     plugin.settings.remoteRootSelected = true;
     const engine = { isRunning: vi.fn(() => false), cancel: vi.fn(), waitForIdle: vi.fn(async () => {}),
+      requireReconciliation: vi.fn(),
       resumePendingRetries: vi.fn(() => 1), needsInitialConfirmation: vi.fn(() => false),
       synchronize: vi.fn(async (_rebuild?: boolean, _confirm?: ConfirmSyncTasks) => true), consumeSuppression: vi.fn(() => false) };
     Object.assign(plugin, { engine });
     return { plugin, engine };
   };
+
+  it("does not start the scheduler or create a replacement database if startup detects corruption", async () => {
+    harness.databaseOpen.mockImplementationOnce(() => { throw new Error("database disk image is malformed"); });
+    const plugin = new YunpanSyncPlugin({} as never, {} as never);
+    await plugin.onload();
+    expect(plugin.isPaused).toBe(true);
+    expect(plugin.currentStatus.message).toBe("本地同步数据库损坏");
+    expect(harness.notice).toHaveBeenCalledWith(expect.stringContaining("保留数据库文件"));
+    expect(harness.domEvents).toHaveLength(0);
+    await plugin.onunload();
+    expect(harness.save).not.toHaveBeenCalled();
+  });
+
+  it("pauses on an unreadable database without more saves, including reconnect and unload", async () => {
+    const { plugin, engine } = await recoveryPlugin();
+    engine.synchronize.mockRejectedValueOnce(new Error("file is not a database"));
+    const persistence = (plugin as unknown as { persistence: { close: ReturnType<typeof vi.fn> } }).persistence;
+    harness.save.mockClear();
+    await plugin.syncNow(false, false);
+    fireNetwork(false); fireNetwork(true); fireVisibility(true); fireVisibility(false);
+    await settleEvents();
+    await plugin.setPaused(false);
+    expect(engine.synchronize).toHaveBeenCalledOnce();
+    expect(plugin.currentStatus.message).toBe("本地同步数据库损坏");
+    expect(plugin.isPaused).toBe(true);
+    expect(harness.save).not.toHaveBeenCalled();
+    await plugin.onunload();
+    expect(persistence.close).toHaveBeenCalledWith(false);
+  });
+
+  it("does not resave after ENOSPC and resumes only after a successful explicit retry", async () => {
+    const { plugin, engine } = await recoveryPlugin();
+    harness.save.mockClear().mockRejectedValueOnce(new Error("ENOSPC: /private/note"))
+      .mockRejectedValueOnce(new Error("EBUSY: /private/note"));
+    await plugin.syncNow(false, false);
+    expect(plugin.isPaused).toBe(true);
+    expect(plugin.currentStatus.message).toBe("本地存储空间不足");
+    expect(harness.save).toHaveBeenCalledOnce();
+    await plugin.syncNow(false, false);
+    await plugin.setPaused(false);
+    expect(plugin.isPaused).toBe(true);
+    expect(plugin.currentStatus.message).toBe("同步状态保存失败");
+    expect(plugin.currentStatus.lastError).not.toContain("/private");
+    expect(engine.synchronize).toHaveBeenCalledOnce();
+    await plugin.setPaused(false);
+    expect(plugin.isPaused).toBe(false);
+    expect(engine.requireReconciliation).toHaveBeenCalled();
+    expect(engine.synchronize).toHaveBeenCalledTimes(2);
+    await plugin.onunload();
+  });
+
+  it("does not let resume overwrite an externally replaced snapshot", async () => {
+    const { plugin, engine } = await recoveryPlugin();
+    harness.save.mockClear().mockRejectedValueOnce(new StorageError("changed", "private database path"));
+    await plugin.syncNow(false, false);
+    await plugin.setPaused(false);
+    await plugin.retryFailed();
+    expect(plugin.isPaused).toBe(true);
+    expect(plugin.currentStatus.lastError).toContain("重新加载插件");
+    expect(plugin.currentStatus.lastError).not.toContain("private");
+    expect(harness.save).toHaveBeenCalledOnce();
+    expect(engine.synchronize).toHaveBeenCalledOnce();
+    await plugin.onunload();
+  });
 
   it.each([
     { mode: "automatic", mobile: false }, { mode: "scheduled", mobile: false },

@@ -1,5 +1,5 @@
 import type { DataAdapter } from "obsidian";
-import type { SyncDatabase } from "../storage/database.js";
+import type { Checkpoint, SyncDatabase } from "../storage/database.js";
 import { md5 } from "../net/signing.js";
 
 export interface DownloadResume {
@@ -39,7 +39,7 @@ export class DownloadCache implements DownloadResume {
   private recoveryAttempted = false;
   constructor(private readonly adapter: DataAdapter, private readonly database: SyncDatabase,
     private readonly binding: string, private readonly taskId: string,
-    private readonly checkpoint: () => Promise<void>) {
+    private readonly checkpoint: Checkpoint) {
     this.directory = `.yunpan-sync/downloads/${md5(`${binding}\n${taskId}`)}`;
   }
 
@@ -76,7 +76,7 @@ export class DownloadCache implements DownloadResume {
       await this.adapter.writeBinary(path, new Uint8Array(bytes).buffer);
     });
     this.database.saveDownloadBlock(this.taskId, index, await checksum(bytes), bytes.length);
-    await this.checkpoint();
+    await this.checkpoint("block");
   }
 
   async clear(): Promise<void> {

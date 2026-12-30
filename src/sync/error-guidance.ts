@@ -1,14 +1,29 @@
 import { isCloudIdentityUnavailable, OpenApiError } from "../net/openapi-client.js";
 import { WindowsPathError } from "../domain/paths.js";
+import { storageFailure, type StorageFailureKind } from "../storage/errors.js";
 import { syncRestrictionError } from "./quota.js";
 
-export type SyncErrorCategory = "cloud-unavailable" | "network" | "space" | "membership" | "cloud-capacity" | "quota-unknown" | "permission" | "occupied" | "authentication" | "destination" | "windows-path" | "cloud-path" | "unknown";
+export type SyncErrorCategory = "database" | "cloud-unavailable" | "network" | "space" | "membership" | "cloud-capacity" | "quota-unknown" | "permission" | "occupied" | "authentication" | "destination" | "windows-path" | "cloud-path" | "unknown";
 
 export interface SyncErrorGuidance {
   category: SyncErrorCategory;
   title: string;
   detail: string;
 }
+
+const storageGuidance: Record<StorageFailureKind, SyncErrorGuidance> = {
+  changed: { category: "database", title: "本地同步数据库已变更",
+    detail: "其他程序已更改同步数据库，已暂停同步。请关闭重复打开的笔记库，重新加载插件。" },
+  version: { category: "database", title: "同步数据库版本过高",
+    detail: "此数据库由更新版本的插件创建。请升级插件后重新加载，原数据库已保留。" },
+  corrupt: { category: "database", title: "本地同步数据库损坏",
+    detail: "本地同步数据库损坏，已暂停同步。请保留数据库文件，从备份恢复后重新加载插件。" },
+  open: { category: "database", title: "无法打开本地同步数据库",
+    detail: "无法打开本地同步数据库，请检查文件访问权限和占用情况后重新加载插件。" },
+  save: { category: "database", title: "同步状态保存失败",
+    detail: "同步状态保存失败，已暂停同步。请检查磁盘空间、文件权限及占用情况后恢复同步。" },
+  space: { category: "space", title: "本地存储空间不足", detail: "本地磁盘空间不足，请清理设备存储后重试。" },
+};
 
 function safeRawErrorDetail(value: string): string | undefined {
   // Some call sites persist an already user-facing detail and the classifier
@@ -29,6 +44,9 @@ function isInternalDirectoryCleanupError(value: string): boolean {
 
 export function classifySyncError(error: unknown): SyncErrorGuidance {
   const raw = error instanceof Error ? error.message : String(error);
+  const storage = storageFailure(error);
+  if (storage) return { ...storageGuidance[storage.kind] };
+  for (const item of Object.values(storageGuidance)) if (raw === item.detail) return { ...item };
   const errno = error instanceof OpenApiError ? error.errno : (raw.match(/\(errno: (-?\d+)\)/)?.[1] ?? raw.match(/错误码 (-?\d+)/)?.[1]);
   const trace = error instanceof OpenApiError ? error.traceId : (raw.match(/\(trace_id: ([\w.:-]+)\)/)?.[1] ?? raw.match(/追踪编号 ([\w.:-]+)/)?.[1]);
   let guidance: SyncErrorGuidance;
@@ -112,7 +130,7 @@ function classifyError(error: unknown): SyncErrorGuidance {
       detail: invalid ? `文件名包含 Windows 不支持的字符：${invalid[1]}` : "云端路径包含 Windows 不支持的文件名，请重命名后再同步。" };
   }
   if (/enospc|no space|空间不足|容量不足|quota/.test(value)) {
-    return { category: "space", title: "本地存储空间不足", detail: "本地磁盘空间不足，请清理设备存储后重试。" };
+    return { ...storageGuidance.space };
   }
   if (/eacces|eperm|permission|forbidden|http 403|无权限|权限不足/.test(value)) {
     return { category: "permission", title: "文件或云端权限不足", detail: "无法读写相关文件，请检查文件权限后重试。" };

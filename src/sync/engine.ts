@@ -1,3 +1,5 @@
+import { saveFailure, storageFailure } from "../storage/errors.js";
+import type { Checkpoint } from "../storage/database.js";
 import { TFile, TFolder, type TAbstractFile, type Vault } from "obsidian";
 import { buildConflictName, explainIgnoredPath, explainFilterIgnoredPath, joinRemotePath, normalizeFilterPath, normalizeVaultPath, remoteToFilterPath, remoteToVaultPath, shouldIgnorePath, mayIncludeDescendant, WindowsPathError, compilePathFilter, validateWindowsPathSegment,
   type PathFilterOptions } from "../domain/paths.js";
@@ -139,6 +141,8 @@ export class SyncEngine {
   private protectedPaths = new ProtectedPaths();
   private protectedNids = new Set<string>();
   private refreshForRetry = false;
+  private reconcileBeforeSync = false;
+  private readonly checkpoint: Checkpoint;
   private runSettings?: PluginSettings;
   private cancellation?: AbortController;
   private staleTaskDetected = false;
@@ -154,15 +158,20 @@ export class SyncEngine {
     private readonly settings: () => PluginSettings,
     private readonly accountKey: string,
     private readonly report: (status: EngineStatus) => void,
-    private readonly checkpoint: () => Promise<void> = async () => undefined,
+    checkpoint: Checkpoint = async () => undefined,
     private readonly reportTransfers: (transfers: FileTransferProgress[]) => void = () => undefined,
     private readonly loadQuota?: () => Promise<SyncQuota>,
     private readonly retryOptions: Pick<TaskRunnerOptions, "maxAttempts" | "retryDelay"> = {},
   ) {
     this.lastSuccess = database.getLastSuccessfulSync();
+    this.checkpoint = async mode => {
+      try { await checkpoint(mode); }
+      catch (error) { throw saveFailure(error); }
+    };
   }
 
   isRunning(): boolean { return this.running; }
+  requireReconciliation(): void { this.reconcileBeforeSync = true; }
   cancel(message = "同步已停止"): void {
     this.cancelled = true;
     this.stopReason = message;
@@ -244,12 +253,16 @@ export class SyncEngine {
     this.staleLocalCache.clear();
     this.transfers.reset();
     this.publishTransfers();
-    const runId = crypto.randomUUID();
-    
-    
+    let storageFailed = false;
+    let completion: string | undefined;
+
     try {
       this.throwIfCancelled();
-      if (!this.database.getCursor(this.accountKey) && this.database.hasBases()) {
+      // Recovery may have retained the binding and baselines but lost the
+      // disposable index. Rebuild it without discarding that binding's history.
+      this.reconcileBeforeSync ||= this.database.needsReconciliation();
+      if (!this.database.getCursor(this.accountKey) && this.database.hasBases() &&
+        !(this.reconcileBeforeSync && this.database.isBindingConfirmed(this.accountKey))) {
         this.database.resetSyncState();
       }
       this.emit("account", "正在检查会员状态与云盘容量");
@@ -266,7 +279,7 @@ export class SyncEngine {
           this.progress(stage, `正在获取云端文件信息…${count > 0 ? `（已读取 ${count.toLocaleString("en-US")} 项）` : ""}`);
         },
       });
-      if (rebuild) {
+      if (rebuild || this.reconcileBeforeSync) {
         await indexer.rebuild();
       } else await indexer.update();
       this.throwIfCancelled();
@@ -299,6 +312,10 @@ export class SyncEngine {
       let appliedChanges = 0;
       this.emit("compare", "正在检查需要同步的文件…");
       await this.planTasks();
+      if (this.reconcileBeforeSync && !indexer.failures.length && !this.fileFailures.length) {
+        this.database.clearReconciliation();
+        this.reconcileBeforeSync = false;
+      }
       await this.confirmIncompatibleFiles(confirmFiles);
       this.pendingValidationFailures = [];
       const planned = this.pendingPlanTasks();
@@ -388,12 +405,15 @@ export class SyncEngine {
         this.emit("error", this.lastError);
         return false;
       }
-      this.lastSuccess = Date.now();
-      this.database.setLastSuccessfulSync(this.lastSuccess);
-      this.emit("idle", syncCompletionMessage(appliedChanges, [...this.incompatibleChoices.values()].filter(choice => choice === "skip").length));
-      
+      completion = syncCompletionMessage(appliedChanges, [...this.incompatibleChoices.values()].filter(choice => choice === "skip").length);
       return true;
     } catch (error) {
+      const failure = storageFailure(error);
+      if (failure) {
+        storageFailed = true;
+        this.requireReconciliation();
+        throw failure;
+      }
       this.fileFailures = this.visibleFileFailures();
       this.pendingValidationFailures = [];
       if (this.cancelled) error = new SyncCancelledError(this.stopReason);
@@ -426,29 +446,49 @@ export class SyncEngine {
       throw restriction ?? error;
     } finally {
       try {
-        const pendingIds = new Set(this.database.listPendingTasks().map(task => task.id));
-        for (const state of this.database.downloadStates()) {
-          if (!pendingIds.has(state.taskId)) await new DownloadCache(this.vault.adapter, this.database,
-            state.binding, state.taskId, this.checkpoint).clear();
-        }
-        const pendingTransferIds = new Set(this.database.listTransferTasks().map(task => task.id));
-        for (const transfer of this.transfers.snapshot()) {
-          if (transfer.state !== "completed" && !pendingTransferIds.has(transfer.id)) this.transfers.remove(transfer.id);
-        }
-        this.publishTransfers(true);
-        this.finishStage();
-        if (this.diagnostic) {
-          this.diagnostic.durationMs = Date.now() - this.diagnostic.startedAt;
-          this.diagnostic.longestBatchMs = this.work.longestBatchMs;
-          this.database.saveDiagnostics(this.diagnostic);
-        }
-        await this.checkpoint();
+        // A database error must not be masked by cleanup queries or a second save.
+        if (!storageFailed) await this.finishPass(completion);
+      } catch (error) {
+        if (storageFailure(error)) this.requireReconciliation();
+        throw error;
       } finally {
         this.running = false;
         this.cancellation = undefined;
         this.runSettings = undefined;
         for (const resolve of this.idleWaiters.splice(0)) resolve();
       }
+    }
+  }
+
+  private async finishPass(completion?: string): Promise<void> {
+    const pendingIds = new Set(this.database.listPendingTasks().map(task => task.id));
+    for (const state of this.database.downloadStates()) {
+      if (!pendingIds.has(state.taskId)) await new DownloadCache(this.vault.adapter, this.database,
+        state.binding, state.taskId, this.checkpoint).clear();
+    }
+    const pendingTransferIds = new Set(this.database.listTransferTasks().map(task => task.id));
+    for (const transfer of this.transfers.snapshot()) {
+      if (transfer.state !== "completed" && !pendingTransferIds.has(transfer.id)) this.transfers.remove(transfer.id);
+    }
+    this.publishTransfers(true);
+    this.finishStage();
+    if (this.diagnostic) {
+      this.diagnostic.durationMs = Date.now() - this.diagnostic.startedAt;
+      this.diagnostic.longestBatchMs = this.work.longestBatchMs;
+      this.database.saveDiagnostics(this.diagnostic);
+    }
+    const success = completion ? Date.now() : undefined;
+    if (success !== undefined) this.database.setLastSuccessfulSync(success);
+    try { await this.checkpoint(); }
+    catch (error) {
+      if (success !== undefined && storageFailure(error)?.kind !== "corrupt") {
+        this.database.setLastSuccessfulSync(this.lastSuccess);
+      }
+      throw error;
+    }
+    if (completion) {
+      this.lastSuccess = success;
+      this.emit("idle", completion);
     }
   }
 

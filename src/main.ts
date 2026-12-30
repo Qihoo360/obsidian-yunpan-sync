@@ -32,6 +32,7 @@ import { DEFAULT_SETTINGS, createDefaultDeviceName, ensureDeviceId, normalizeSet
   normalizeScheduledInterval, MIN_SCHEDULED_INTERVAL_MINUTES, MAX_SCHEDULED_INTERVAL_MINUTES,
   validFileSizeRange,
   type FilterRule, type PluginSettings, type SyncStrategy, type ConflictStrategy } from "./settings.js";
+import { saveFailure, StorageError, storageFailure } from "./storage/errors.js";
 import { DatabasePersistence } from "./storage/persistence.js";
 import { SyncEngine, type EngineStatus, type IncompatibleFileChoice } from "./sync/engine.js";
 import { DownloadMachine } from "./transfer/download.js";
@@ -45,7 +46,7 @@ import { overallTransferProgress, summarizeTransfers, type FileTransferProgress 
 import { ConflictPolicyConfirmModal, SyncPolicyConfirmModal, SyncPolicyModal, SyncProgressModal, SyncTaskPreviewModal, type SyncSelection, type SyncSelectionContext } from "./ui/sync-modal.js";
 import { SYNC_POLICY_DESCRIPTIONS } from "./domain/sync-policy-copy.js";
 import { openPluginSettings } from "./ui/plugin-settings.js";
-import type { SyncConflict, SyncTask } from "./storage/database.js";
+import type { Checkpoint, SyncConflict, SyncTask } from "./storage/database.js";
 import { RemoteDirectoryModal } from "./ui/remote-directory-modal.js";
 import { YUNPAN_STATUS_VIEW, YunpanStatusView } from "./ui/status-view.js";
 import { classifySyncError } from "./sync/error-guidance.js";
@@ -68,7 +69,10 @@ import { DownloadCache, discardDownloads } from "./transfer/download-cache.js";
 const INITIAL_SYNC_DELAY_MS = 1500;
 const FILE_EVENT_DEBOUNCE_MS = 10_000;
 
-function messageOf(error: unknown): string { return error instanceof Error ? error.message : String(error); }
+function messageOf(error: unknown): string {
+  if (error instanceof StorageError) return classifySyncError(error).detail;
+  return error instanceof Error ? error.message : String(error);
+}
 
 interface SyncRun {
   engine: SyncEngine | undefined;
@@ -78,6 +82,7 @@ export default class YunpanSyncPlugin extends Plugin {
   settings: PluginSettings = { ...DEFAULT_SETTINGS };
   private secrets!: SecretStore;
   private persistence?: DatabasePersistence;
+  private storageError?: StorageError;
   private engine?: SyncEngine;
   private status: EngineStatus = initialStatus();
   private statusBar?: HTMLElement;
@@ -169,22 +174,31 @@ export default class YunpanSyncPlugin extends Plugin {
     );
     const pluginDir = this.manifest.dir;
     if (!pluginDir) throw new Error("Plugin directory is unavailable");
-    this.persistence = await DatabasePersistence.open(this.app.vault.adapter, normalizePath(pluginDir));
-    if (requiresProductionReset(persisted)) {
-      this.secrets.clearAuth();
-      this.secrets.clearPendingOAuth();
-      this.persistence.database.clearProductionBinding();
+    try {
+      this.persistence = await DatabasePersistence.open(this.app.vault.adapter, normalizePath(pluginDir));
+      if (requiresProductionReset(persisted)) {
+        this.secrets.clearAuth();
+        this.secrets.clearPendingOAuth();
+        this.persistence.database.clearProductionBinding();
+        await this.persistence.save();
+        await this.saveData(this.settings);
+        new Notice("服务已更新为生产环境，请重新登录并确认同步目录");
+      } else if (createdDeviceId || createdDeviceName || JSON.stringify(persisted) !== JSON.stringify(this.settings)) await this.saveData(this.settings);
+      this.persistence.database.recoverInterruptedTasks();
+      if (this.persistence.recovered) new Notice("已从本地快照恢复同步数据库，下次同步将重新核对两端文件。");
       await this.persistence.save();
-      await this.saveData(this.settings);
-      new Notice("服务已更新为生产环境，请重新登录并确认同步目录");
-    } else if (createdDeviceId || createdDeviceName || JSON.stringify(persisted) !== JSON.stringify(this.settings)) await this.saveData(this.settings);
-    this.persistence.database.recoverInterruptedTasks();
-    
-    await this.persistence.save();
-    const restoredCounts = this.persistence.database.taskCounts();
-    const restoredFailures = this.persistence.database.listFailedTasks().filter(task => task.state === "failed");
-    this.status = restoredStatus(this.auth, this.persistence.database.getLastSuccessfulSync(), restoredCounts, restoredFailures);
-    if (this.settings.paused) this.status = { ...this.status, phase: "paused", message: "同步已暂停", lastError: undefined };
+      const restoredCounts = this.persistence.database.taskCounts();
+      const restoredFailures = this.persistence.database.listFailedTasks().filter(task => task.state === "failed");
+      this.status = restoredStatus(this.auth, this.persistence.database.getLastSuccessfulSync(), restoredCounts, restoredFailures);
+      if (this.settings.paused) this.status = { ...this.status, phase: "paused", message: "同步已暂停", lastError: undefined };
+    } catch (error) {
+      // Do not start scheduling, bind another account, or save an empty database.
+      const failure = storageFailure(error) ?? new StorageError("open", error);
+      this.statusBar = this.addStatusBarItem();
+      this.pauseForStorage(failure, true);
+      this.statusBar.addEventListener("click", () => new Notice(this.status.lastError!, 10000));
+      return;
+    }
     this.statusBar = this.addStatusBarItem();
     this.statusBar.addClass("yunpan-sync-status");
     this.statusBar.setAttr("aria-label", "打开 360AI 云盘同步状态");
@@ -223,7 +237,8 @@ export default class YunpanSyncPlugin extends Plugin {
     this.endLoginAttempt();
     this.lifecycle.dispose();
     await settleForPause(true, this.engine);
-    await this.persistence?.close();
+    try { await this.persistence?.close(!this.storageError); }
+    catch (error) { this.pauseForStorage(saveFailure(error)); }
   }
 
   async saveSettings({ refresh = true }: { refresh?: boolean } = {}): Promise<void> {
@@ -239,6 +254,7 @@ export default class YunpanSyncPlugin extends Plugin {
   get currentStatus(): EngineStatus { return this.status; }
   /** The single persisted timestamp shared by settings and the status sidebar. */
   get lastSuccessfulSync(): number | undefined {
+    if (this.storageError) return this.status.lastSuccess;
     return this.persistence?.database.getLastSuccessfulSync() ?? this.status.lastSuccess;
   }
   get failedTasks(): readonly SyncTask[] { return this.status.failedTasks ?? []; }
@@ -246,11 +262,13 @@ export default class YunpanSyncPlugin extends Plugin {
   get profile(): AccountProfile | undefined { return this.accountProfile; }
   get profileLoading(): boolean { return this.accountProfileLoading; }
   get profileError(): string | undefined { return this.accountProfileError; }
-  get isPaused(): boolean { return this.settings.paused; }
+  get isPaused(): boolean { return !!this.storageError || this.settings.paused; }
   get remoteRootSelected(): boolean { return this.settings.remoteRootSelected === true; }
   get isSyncing(): boolean { return this.removingFailure || (Boolean(this.syncStarting) && this.remoteRootSelected) || (this.engine?.isRunning() ?? false); }
   get transferProgress(): readonly FileTransferProgress[] { return this.transfers; }
-  get conflicts(): readonly SyncConflict[] { return this.persistence?.database.listUnresolvedConflicts() ?? []; }
+  get conflicts(): readonly SyncConflict[] {
+    return this.storageError ? [] : this.persistence?.database.listUnresolvedConflicts() ?? [];
+  }
   get isMobileDevice(): boolean { return Platform.isMobileApp; }
   private get isMobileBackgrounded(): boolean {
     return this.isMobileDevice && document.visibilityState === "hidden";
@@ -323,7 +341,7 @@ export default class YunpanSyncPlugin extends Plugin {
   }
 
   async login(prepared: PreparedMobileOAuth | undefined = this.mobileLoginPreparation.ready): Promise<void> {
-    if (this.loginAttempt) return;
+    if (this.loginAttempt || this.storageBlocked()) return;
     if (this.isMobileDevice && !prepared) { await this.prepareMobileLogin(true); return; }
     // Also invalidate a restored mobile callback that may still be exchanging tokens.
     this.endLoginAttempt();
@@ -381,7 +399,7 @@ export default class YunpanSyncPlugin extends Plugin {
         // The remote root belongs to the account, so never carry the previous
         // account's selected folder into a replacement login.
         await settleForPause(true, this.engine);
-        if (this.persistence) await discardDownloads(this.app.vault.adapter, this.persistence.database, () => this.persistence!.save());
+        if (this.persistence) await discardDownloads(this.app.vault.adapter, this.persistence.database, () => this.saveCheckpoint());
         if (!current()) return;
         this.rememberAccountDirectory();
         this.persistence?.database.resetSyncState();
@@ -414,8 +432,7 @@ export default class YunpanSyncPlugin extends Plugin {
         if (this.mobileLoginWaiter) window.clearTimeout(this.mobileLoginWaiter.timer);
         this.mobileLoginWaiter = undefined;
         this.settingTab?.renderLogin();
-        try { await this.persistence?.save(); }
-        catch { if (this.loginGeneration === generation) new Notice("登录状态保存失败，请重试"); }
+        if (!this.storageError) await this.saveCheckpoint().catch(() => undefined);
       }
     }
   }
@@ -429,8 +446,10 @@ export default class YunpanSyncPlugin extends Plugin {
       this.engine.cancel();
       await this.engine.waitForIdle();
     }
-    if (this.persistence) await discardDownloads(this.app.vault.adapter, this.persistence.database, () => this.persistence!.save());
-    this.unconfirmCurrentBinding();
+    if (this.persistence && !this.storageError) {
+      await discardDownloads(this.app.vault.adapter, this.persistence.database, () => this.saveCheckpoint());
+      this.unconfirmCurrentBinding();
+    }
     this.rememberAccountDirectory();
     this.secrets.clearAuth();
     this.expiredAuthQid = undefined;
@@ -444,10 +463,10 @@ export default class YunpanSyncPlugin extends Plugin {
     this.settings.remoteRootSelected = false;
     this.directoryChoiceDismissed = false;
     await this.saveSettings();
-    this.persistence?.database.resetSyncState();
-    await this.persistence?.save();
+    if (this.storageError?.kind !== "corrupt") this.persistence?.database.resetSyncState();
+    if (!this.storageError) await this.saveCheckpoint().catch(() => undefined);
     this.engine = undefined;
-    this.updateStatus({ phase: "idle", message: "未登录", queued: 0, failed: 0 });
+    if (!this.storageError) this.updateStatus({ phase: "idle", message: "未登录", queued: 0, failed: 0 });
     this.settingTab?.refresh();
   }
 
@@ -511,21 +530,54 @@ export default class YunpanSyncPlugin extends Plugin {
   
 
   async setRemoteRoot(value: string): Promise<void> {
+    if (this.storageBlocked()) return;
     this.clearCloudIdentityRecovery();
     const root = normalizeRemoteRoot(value);
     if (root === normalizeRemoteRoot(this.settings.remoteRoot) && this.settings.remoteRootSelected) return;
     await settleForPause(true, this.engine);
-    if (this.persistence) await discardDownloads(this.app.vault.adapter, this.persistence.database, () => this.persistence!.save());
+    if (this.persistence) await discardDownloads(this.app.vault.adapter, this.persistence.database, () => this.saveCheckpoint());
     this.persistence?.database.resetSyncState();
     this.settings.remoteRoot = root;
     this.settings.remoteRootSelected = true;
     this.directoryChoiceDismissed = false;
     this.rememberAccountDirectory();
-    await this.persistence?.save();
+    await this.saveCheckpoint();
     await this.saveSettings();
     await this.configureEngine();
     this.updateStatus({ phase: "idle", message: "远端目录已变更，将在下次同步重建基线", queued: 0, failed: 0 });
     this.scheduleInitialSync();
+  }
+
+  private storageBlocked(): boolean {
+    if (!this.storageError) return false;
+    new Notice(classifySyncError(this.storageError).detail);
+    return true;
+  }
+
+  private pauseForStorage(error: StorageError, startup = false): void {
+    if (this.storageError === error) return;
+    this.storageError = error;
+    this.lifecycle.dispose();
+    this.clearCloudIdentityRecovery();
+    this.recoveryRequest = undefined;
+    this.validatedDirectory = undefined;
+    if (this.engine?.isRunning()) this.engine.cancel();
+    const guidance = classifySyncError(error);
+    const detail = startup && !guidance.detail.includes("重新加载插件")
+      ? guidance.detail + "处理后请重新加载插件。" : guidance.detail;
+    this.updateStatus({ ...this.status, phase: "error", message: guidance.title,
+      lastError: detail, restriction: undefined });
+    new Notice(detail, 10000);
+  }
+
+  private async saveCheckpoint(mode?: "block"): Promise<void> {
+    if (this.storageError) throw this.storageError;
+    try { await this.persistence?.save(mode); }
+    catch (error) {
+      const failure = saveFailure(error);
+      this.pauseForStorage(failure);
+      throw failure;
+    }
   }
 
   async syncNowManually(): Promise<void> {
@@ -533,6 +585,10 @@ export default class YunpanSyncPlugin extends Plugin {
   }
 
   async syncNow(rebuild = false, interactive = true, live = false, manualSelection = false): Promise<void> {
+    if (this.storageError) {
+      if (interactive) this.storageBlocked();
+      return;
+    }
     const existing = this.syncStarting ?? (this.engine?.isRunning() ? this.activeSyncRun : undefined);
     if (existing) {
       // Join the active run, including its asynchronous preflight.
@@ -543,6 +599,11 @@ export default class YunpanSyncPlugin extends Plugin {
     this.activeSyncRun = start;
     this.syncRuns.add(start);
     try { await this.startSync(rebuild, interactive, start, live, manualSelection); }
+    catch (error) {
+      const failure = storageFailure(error);
+      if (!failure) throw error;
+      this.pauseForStorage(failure);
+    }
     finally {
       if (this.syncStarting === start) this.syncStarting = undefined;
       if (this.activeSyncRun === start) this.activeSyncRun = undefined;
@@ -566,7 +627,7 @@ export default class YunpanSyncPlugin extends Plugin {
       }
       return;
     }
-    if (this.settings.paused) {
+    if (this.isPaused) {
       if (interactive) new Notice("同步已暂停，请先恢复同步");
       return;
     }
@@ -577,7 +638,7 @@ export default class YunpanSyncPlugin extends Plugin {
     if (!this.settings.remoteRootSelected) {
       if (!interactive && this.directoryChoiceDismissed) return;
       this.directoryChoice ??= this.chooseInitialDirectory(false).finally(() => { this.directoryChoice = undefined; });
-      if (!await this.directoryChoice || this.settings.paused || this.unloading || this.isMobileBackgrounded ||
+      if (!await this.directoryChoice || this.isPaused || this.unloading || this.isMobileBackgrounded ||
         interruptionGeneration !== this.interruptionGeneration) return;
       // Another caller may have started while the chooser was open.
       if (this.engine?.isRunning()) return;
@@ -600,7 +661,7 @@ export default class YunpanSyncPlugin extends Plugin {
     start.engine = engine;
     const api = this.api;
     const pauseGeneration = this.pauseGeneration;
-    const current = () => !this.unloading && !this.isMobileBackgrounded && !this.settings.paused &&
+    const current = () => !this.unloading && !this.isMobileBackgrounded && !this.isPaused &&
       this.engine === engine && this.api === api && pauseGeneration === this.pauseGeneration &&
       interruptionGeneration === this.interruptionGeneration &&
       !(typeof navigator !== "undefined" && navigator.onLine === false);
@@ -668,7 +729,7 @@ export default class YunpanSyncPlugin extends Plugin {
       }
       if (this.status.phase === "idle") this.clearCloudIdentityRecovery();
       if (!current()) return;
-      await this.persistence?.save();
+      await this.saveCheckpoint();
       if (refreshInterruptedStatus) this.scheduleUi(true);
       if (interactive && this.status.phase === "idle" && isSuccessfulSyncMessage(this.status.message)) {
         this.displayedSyncWarnings.clear();
@@ -677,8 +738,10 @@ export default class YunpanSyncPlugin extends Plugin {
         if (this.conflicts.length > 0) new Notice(`检测到 ${this.conflicts.length} 个冲突，已保留双方文件`);
       }
     } catch (error) {
-      if (!current()) return;
-      await this.persistence?.save();
+      const failure = storageFailure(error);
+      if (failure) { this.pauseForStorage(failure); return; }
+      if (!current() || this.storageError) return;
+      try { await this.saveCheckpoint(); } catch { return; }
       this.validatedDirectory = undefined;
       if (error instanceof SyncPreflightError) {
         this.updateStatus({ ...this.status, phase: "error", message: error.message, lastError: error.message, restriction: error });
@@ -758,21 +821,24 @@ export default class YunpanSyncPlugin extends Plugin {
   }
 
   async retryFailed(): Promise<void> {
+    if (this.storageBlocked()) return;
     if (this.removingFailure) { new Notice("正在保存失败记录，请稍后重试"); return; }
     const count = this.engine?.retryFailed() ?? 0;
-    await this.persistence?.save();
+    try { await this.saveCheckpoint(); } catch { return; }
     new Notice(`已重新排队 ${count} 个任务`);
     if (count) await this.syncNowManually();
   }
 
   async retryTask(id: string): Promise<void> {
+    if (this.storageBlocked()) return;
     if (this.removingFailure) { new Notice("正在保存失败记录，请稍后重试"); return; }
     if (!this.engine?.retryTask(id)) { new Notice("该任务当前不可重试"); return; }
-    await this.persistence?.save();
+    try { await this.saveCheckpoint(); } catch { return; }
     await this.syncNowManually();
   }
 
   async removeFailedTask(id: string): Promise<void> {
+    if (this.storageBlocked()) return;
     if (this.isSyncing) {
       new Notice("同步进行中，暂时不能删除失败记录");
       return;
@@ -783,13 +849,13 @@ export default class YunpanSyncPlugin extends Plugin {
     try {
       const state = this.persistence?.database.downloadStates().find(state => state.taskId === id);
       if (state && this.persistence) await new DownloadCache(this.app.vault.adapter, this.persistence.database,
-        state.binding, id, () => this.persistence!.save()).clear();
+        state.binding, id, () => this.saveCheckpoint()).clear();
       if (!this.engine.removeFailedTask(id)) {
         new Notice("该失败记录已不存在或不可删除");
         return;
       }
       removed = true;
-      await this.persistence?.save();
+      await this.saveCheckpoint();
       new Notice(this.status.failed === 0 ? "失败记录已清除，可重新同步" : "失败记录已删除");
     } catch (error) {
       new Notice(removed ? `记录已从当前会话移除，但保存失败，重启后可能恢复：${messageOf(error)}`
@@ -803,6 +869,7 @@ export default class YunpanSyncPlugin extends Plugin {
   }
 
   async ignoreTask(id: string): Promise<void> {
+    if (this.storageBlocked()) return;
     if (this.isSyncing) { new Notice("同步进行中，请结束本轮同步后再忽略文件"); return; }
     const persistence = this.persistence;
     const engine = this.engine;
@@ -824,9 +891,9 @@ export default class YunpanSyncPlugin extends Plugin {
       saved = true;
       const state = persistence.database.downloadStates().find(state => state.taskId === id);
       if (state) await new DownloadCache(this.app.vault.adapter, persistence.database,
-        state.binding, id, () => persistence.save()).clear();
+        state.binding, id, () => this.saveCheckpoint()).clear();
       engine.removeFailedTask(id);
-      await persistence.save();
+      await this.saveCheckpoint();
       new Notice(`已忽略 ${path}，后续不再上传或下载；可在“过滤规则”中删除或停用对应规则`);
     } catch (error) {
       new Notice(saved ? `忽略规则已保存，但清理失败记录失败：${messageOf(error)}` : `忽略文件失败：${messageOf(error)}`);
@@ -917,12 +984,17 @@ export default class YunpanSyncPlugin extends Plugin {
   }
 
   async resolveConflict(id: number): Promise<void> {
-    if (this.persistence?.database.resolveConflict(id)) await this.persistence.save();
+    if (this.storageBlocked()) return;
+    if (this.persistence?.database.resolveConflict(id)) await this.saveCheckpoint().catch(() => undefined);
     this.refreshStatusViews();
     this.settingTab?.refresh();
   }
 
   async setPaused(paused: boolean): Promise<void> {
+    if (this.storageError && (paused || !this.storageError.canResume)) {
+      this.storageBlocked();
+      return;
+    }
     const generation = ++this.pauseGeneration;
     const stopping = paused && this.stoppingRequested;
     if (paused) {
@@ -938,9 +1010,17 @@ export default class YunpanSyncPlugin extends Plugin {
       if (paused) await this.saveData(this.settings);
       await this.engine?.waitForIdle();
       if (generation !== this.pauseGeneration || this.unloading) return;
+      if (this.storageError) {
+        if (paused || !this.storageError.canResume) return;
+        // Only an explicit resume may retry a failed write. Reconcile any
+        // side effects first through the next scan, never by replaying a task.
+        this.persistence?.database.recoverInterruptedTasks(true);
+        this.engine?.requireReconciliation();
+        await this.persistence?.save();
+        this.storageError = undefined;
+      } else await this.saveCheckpoint();
       this.settings.paused = paused;
       await this.saveData(this.settings);
-      await this.persistence?.save();
       this.configureSchedule();
       this.stoppingRequested = false;
       this.updateStatus({ ...this.status,
@@ -950,8 +1030,9 @@ export default class YunpanSyncPlugin extends Plugin {
       this.settingTab?.refresh();
     });
     this.pauseTransition = transition;
-    await transition;
-    if (!paused && generation === this.pauseGeneration && !this.unloading) {
+    try { await transition; }
+    catch (error) { this.pauseForStorage(saveFailure(error)); return; }
+    if (!paused && generation === this.pauseGeneration && !this.unloading && !this.storageError) {
       this.engine?.resumePendingRetries();
       await this.syncNow(false, false, true);
     }
@@ -978,6 +1059,7 @@ export default class YunpanSyncPlugin extends Plugin {
   }
 
   async chooseRemoteRoot(showPolicy = true): Promise<void> {
+    if (this.storageBlocked()) return;
     if (!this.api) { new Notice("请先登录 360AI 云盘"); return; }
     if (this.directoryModal) return;
     const api = this.api;
@@ -1208,12 +1290,12 @@ export default class YunpanSyncPlugin extends Plugin {
       }, scheduler, () => this.engine?.checkContinuing(), signal);
     };
     const ownerQid = () => this.settings.ownerQid;
-    const checkpoint = () => this.persistence!.save();
+    const checkpoint: Checkpoint = mode => this.saveCheckpoint(mode);
     this.engine = new SyncEngine(this.app.vault, this.persistence.database, syncApi,
       new UploadMachine(syncApi, makeStore, this.persistence.database, ownerQid, checkpoint),
       new DownloadMachine(syncApi, makeStore, ownerQid), () => this.settings,
       `${auth.qid}:${this.app.vault.getName()}:${normalizeRemoteRoot(this.settings.remoteRoot)}`,
-      (status) => this.updateStatus(status), checkpoint,
+      (status) => { if (!this.storageError) this.updateStatus(status); }, checkpoint,
       (transfers) => this.updateTransfers(transfers), async () => {
         const data = await syncApi.call<Record<string, unknown>>("User.getUserDetail", {});
         const qid = this.auth?.qid;
@@ -1282,6 +1364,7 @@ export default class YunpanSyncPlugin extends Plugin {
   }
 
   private configureSchedule(): void {
+    if (this.storageError) return;
     this.lifecycle.configurePolling(this.isMobileBackgrounded ? undefined : pollIntervalMs(this.settings),
       () => void this.syncNow(false, false));
     this.scheduleInitialSync();
@@ -1289,7 +1372,7 @@ export default class YunpanSyncPlugin extends Plugin {
 
   private scheduleInitialSync(): void {
     const engine = this.engine;
-    if (this.unloading || this.isMobileBackgrounded || this.settings.paused || this.settings.mode !== "automatic" ||
+    if (this.unloading || this.isMobileBackgrounded || this.isPaused || this.settings.mode !== "automatic" ||
       !engine || engine.isRunning() || this.directoryChoiceDismissed || this.dismissedInitialConfirmations.has(engine) ||
       (!engine.needsInitialConfirmation() && !(this.persistence?.database.taskCounts().queued))) return;
     // Keep startup detection responsive; file events use a longer debounce
@@ -1331,12 +1414,12 @@ export default class YunpanSyncPlugin extends Plugin {
     this.recoveryRequest = undefined;
     this.taskPreview?.cancel();
     interruptSyncForDisconnect(this.engine);
-    if (!this.settings.paused) this.updateStatus({ ...this.status, phase: "paused",
+    if (!this.isPaused) this.updateStatus({ ...this.status, phase: "paused",
       message: "网络已断开，同步已暂停", lastError: undefined });
   }
 
   private canAutomaticallyResume(): boolean {
-    return !this.unloading && !this.settings.paused && !this.isMobileBackgrounded &&
+    return !this.unloading && !this.isPaused && !this.isMobileBackgrounded &&
       this.settings.mode !== "manual" && !(typeof navigator !== "undefined" && navigator.onLine === false);
   }
 
@@ -1371,7 +1454,7 @@ export default class YunpanSyncPlugin extends Plugin {
   }
 
   private async handleVisibilityChange(): Promise<void> {
-    if (!this.isMobileDevice) return;
+    if (!this.isMobileDevice || this.storageError) return;
     this.configureSchedule();
     if (document.visibilityState === "hidden") {
       this.clearCloudIdentityRecovery();
@@ -1379,20 +1462,26 @@ export default class YunpanSyncPlugin extends Plugin {
       this.recoveryRequest = undefined;
       this.taskPreview?.cancel();
       await settleForPause(true, this.engine);
-      await this.persistence?.save();
+      await this.saveCheckpoint().catch(() => undefined);
     } else await this.requestAutomaticResume();
   }
 
   private onVaultEvent(path: string): void {
     const filter = { syncObsidianConfig: this.settings.syncObsidianConfig,
       filterRules: this.settings.filterRules, pluginId: this.manifest.id };
-    if (this.isMobileBackgrounded || this.settings.mode !== "automatic" || this.settings.paused || shouldIgnorePath(path, filter) || this.engine?.consumeSuppression(path)) return;
+    if (this.isMobileBackgrounded || this.settings.mode !== "automatic" || this.isPaused || shouldIgnorePath(path, filter) || this.engine?.consumeSuppression(path)) return;
     this.scheduleDebouncedSync();
   }
 
   private async onVaultRename(source: string, destination: string): Promise<void> {
-    this.engine?.recordRename(source, destination);
-    await this.persistence?.save();
+    if (this.storageError) return;
+    try {
+      this.engine?.recordRename(source, destination);
+      await this.saveCheckpoint();
+    } catch (error) {
+      this.pauseForStorage(saveFailure(error));
+      return;
+    }
     if (!this.isMobileBackgrounded && this.settings.mode === "automatic" && !this.settings.paused) this.scheduleDebouncedSync();
   }
 
@@ -1477,9 +1566,9 @@ export default class YunpanSyncPlugin extends Plugin {
 
   private async resetSyncScope(message: string): Promise<void> {
     this.unconfirmCurrentBinding();
-    if (this.persistence) await discardDownloads(this.app.vault.adapter, this.persistence.database, () => this.persistence!.save());
+    if (this.persistence) await discardDownloads(this.app.vault.adapter, this.persistence.database, () => this.saveCheckpoint());
     this.persistence?.database.resetSyncState();
-    await this.persistence?.save();
+    await this.saveCheckpoint();
     await this.saveSettings();
     await this.configureEngine();
     this.updateStatus({ phase: "idle", message: `${message}，首次同步前需要确认`, queued: 0, failed: 0 });
