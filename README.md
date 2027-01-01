@@ -69,13 +69,16 @@
 - **过滤规则**：可按文件名、目录或通配符包含或排除内容，支持启停、调整顺序和区分大小写；规则按列表从上到下匹配，最后命中的规则生效，同时作用于上传、下载和本地变更监听。
 - **完整性校验**：上传和下载使用文件哈希及分块哈希校验，下载完成后再替换目标文件。
 - **同步状态**：手动同步时状态栏展示当前阶段，内容无变化时会明确提示“本地与云端已是最新”；后台自动同步保持状态栏稳定，错误仍会提示。
-- **响应与阶段**：本地扫描、索引处理和任务生成按最多 100 项或约 8ms 让出主线程；手动同步展示云端请求、索引处理、本地扫描、任务生成、传输、校验和保存阶段，以及绑定目录已读取/比较项数、本地当前路径和已处理字节。界面更新合并为最多每 200ms 一次，完成、停止及错误立即刷新。本地数据库仅保留最近一次运行的阶段耗时、数量和最长处理批次，不保存文件内容或认证 URL。
-- **文件传输**：上传和下载共享最多 5 个文件槽位，目录、删除、移动和重命名串行；父目录成功后才执行子任务。OpenAPI 元数据请求串行、启动间隔至少 200ms；限流使用账号内共享冷却。
-- **桌面大文件**：哈希与上传按 512 KiB 分块读取，下载范围请求每次最多 1 MiB。下载分块保存在插件管理的缓存中，重启后校验并复用已有块，重新获取凭据，只传输缺失块；云端内容变化或缓存损坏时重新下载相关数据。完整校验后再替换目标，处理中本地文件变化会中止该任务。移动端通过适配器保存下载块，最终文件仍使用整文件写入。
+- **响应与阶段** 本地扫描、索引处理和任务生成每处理 100 项或约 8 毫秒让出一次主线程。手动同步展示云端请求、索引处理、本地扫描、任务生成、传输、校验和保存进度。界面通常每 200 毫秒最多刷新一次，完成、停止及错误立即显示。性能统计仅保留最近一次运行的阶段耗时、数量和最长处理批次。
+- **本地文件变化** 扫描时遇到文件被改写或短暂消失，插件会单独重读该文件，最多额外尝试两次。如果文件仍在变化，插件会保留两端文件和同步基线，在跳过清单中显示路径，下次同步再检查。
+- **文件传输** 上传和下载共享 5 个文件槽位。目录、删除、移动和重命名串行，父目录成功后才执行子任务。下载地址查询最多同时执行 3 个，启动间隔至少 50 毫秒。其他 OpenAPI 请求串行，启动间隔至少 200 毫秒。限流后同一账号的请求共同退避，下载地址查询在最近一次限流后的 60 秒内按串行规则执行。
+- **校验与续传** 桌面端哈希与上传按 512 KiB 分块读取，下载范围请求每次最多 1 MiB。新下载的单块文件直接校验并保存。多块文件在重启后校验缓存并补传缺失块，整份文件校验通过后再替换目标。移动端最终仍使用整文件写入。
 
 ### 冲突处理
 
-当本地和云端从同一同步基线开始都发生变化时，插件不会静默覆盖本地内容：
+自动合并使用保存在本机的 UTF-8 文本基线，每份最多 1 MiB。图片、PDF 等附件只保留同步所需的元数据。升级时会清理旧的附件内容缓存。合并限制不改变文件同步大小设置。
+
+两端都修改了同一文件时，插件按所选冲突策略处理。使用默认策略时，能安全合并的文本会自动合并。无法合并时，插件会保留冲突副本。
 
 1. 本地文件会被保存为 `文件名 (冲突文件-设备名-YYYYMMDD-HHmmss).扩展名`，文件夹为 `文件夹名 (冲突文件夹-设备名-YYYYMMDD-HHmmss)`；时间采用设备本地时区。
    名称超长时，保留原名称的首尾、完整扩展名，并加入原路径的 8 位短哈希；中文后缀和重名序号一并计入 255 字节及 255 个 UTF-16 编码单元的限制。完整原始路径保存在本机冲突记录中，状态面板会提示名称已缩短。
@@ -171,13 +174,16 @@ Going offline temporarily interrupts synchronization without disabling automatic
 - **Ignore a file**: Failed files offer an ignore action that saves a full-path exclusion in this vault. Later runs skip uploads and downloads for that path, preserving both copies and the baseline. Same-named files in other directories are unaffected. Remove or disable the exclusion in Filter rules and save to resume syncing. Deleting a failure record only clears its history; later runs still detect the file.
 - **Integrity checks**: Verify whole-file and block hashes during transfer, and replace a downloaded target only after validation succeeds.
 - **Clear outcomes**: Manual sync uses the status bar to report the current phase and explicitly says when local and cloud content are already up to date. Background errors remain visible without turning successful runs into repeated notifications.
-- **Responsive processing**: Scanning, indexing, and planning yield after at most 100 items or about 8ms. Manual progress distinguishes cloud requests, index processing, local scanning, planning, transfer, verification, and saving. It reports account-wide and bound-folder counts, the current local path, and processed bytes. UI refreshes are coalesced to at most once per 200ms, with immediate final, stopped, and error updates. The local database retains only the latest run's phase timings, counts, and longest processing batch, without content or authenticated URLs.
-- **Transfer scheduling**: Uploads and downloads share five file slots. Directory, delete, move and rename operations remain sequential and respect parent dependencies. Metadata requests start at least 200ms apart and share rate-limit cooldown with file requests.
-- **Desktop large files**: Hashing and upload read 512 KiB blocks. Download ranges are capped at 1 MiB. Verified cached blocks survive interruptions; downloads refresh credentials and fetch missing blocks before whole-file verification and target replacement. Local changes during processing stop the task. Mobile adapters retain download blocks, while final file writes still use whole-file buffers.
+- **Responsive processing** Scanning, indexing and planning yield after at most 100 items or about 8 ms. Manual progress distinguishes transfer, verification and saving. The UI refreshes at most once per 200 ms and immediately on completion, interruption or error. Performance statistics retain only the latest run’s phase timings, counts and longest processing batch.
+- **Local edits** If a file changes or briefly disappears during a scan, the plugin retries that file up to twice. Persistent changes protect both copies and the baseline. The skipped list shows the path and the next sync checks the file again.
+- **Transfer scheduling** Uploads and downloads share five file slots. Directory, delete, move and rename operations remain sequential and respect parent dependencies. Up to three download address lookups can overlap, with starts at least 50 ms apart. Other OpenAPI calls remain sequential with starts at least 200 ms apart. Rate limits pause requests across the account and restore serial scheduling for 60 seconds after the last limit.
+- **Verification and resume** Desktop hashing and uploads use 512 KiB reads. Download ranges are capped at 1 MiB. New single-block downloads go directly to verification and saving. Multi-block downloads reuse verified cached blocks after interruptions. The plugin verifies the entire file before replacing the target. Mobile adapters write the final file using a whole-file buffer.
 
 ### Conflict Handling
 
-When both local and remote content have changed since the same baseline, the plugin does not silently overwrite the local version:
+Automatic merging uses locally stored UTF-8 text baselines of up to 1 MiB each. The plugin keeps metadata for attachments such as images and PDFs and removes legacy attachment contents from the baseline cache on upgrade. These limits do not change the transfer size settings.
+
+When both copies change, the selected conflict policy applies. The default policy merges text where possible and preserves a conflict copy when a safe merge is unavailable.
 
 1. Local files are saved as `name (冲突文件-device-YYYYMMDD-HHmmss).ext`; folders use `name (冲突文件夹-device-YYYYMMDD-HHmmss)`. Timestamps use the device timezone.
    Long names retain their beginning, ending and full extension, with an 8-digit path hash. The suffix and collision sequence count toward both the 255-byte and 255-UTF-16-unit segment budgets. The complete original path is retained in the local conflict record, and the status panel indicates shortened names.

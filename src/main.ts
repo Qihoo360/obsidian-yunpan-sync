@@ -38,7 +38,7 @@ import { SyncEngine, type EngineStatus, type IncompatibleFileChoice } from "./sy
 import { DownloadMachine } from "./transfer/download.js";
 import { StoreClient } from "./transfer/store-client.js";
 import { UploadMachine } from "./transfer/upload.js";
-import { normalizeFilterPath, normalizeRemoteRoot, normalizeVaultPath, shouldIgnorePath, parseExcludedExtensions } from "./domain/paths.js";
+import { isSyncTemporaryPath, normalizeFilterPath, normalizeRemoteRoot, normalizeVaultPath, shouldIgnorePath, parseExcludedExtensions } from "./domain/paths.js";
 import { OPENAPI_SIGNING_SECRET } from "./config/openapi.js";
 import { initialStatus, restoredStatus } from "./status.js";
 import { completionNotice, isSuccessfulSyncMessage } from "./sync/outcome.js";
@@ -1474,7 +1474,9 @@ export default class YunpanSyncPlugin extends Plugin {
   }
 
   private async onVaultRename(source: string, destination: string): Promise<void> {
-    if (this.storageError) return;
+    // The task already checkpoints these atomic file replacements. A vault
+    // notification must not force another full snapshot or schedule a new sync.
+    if (this.storageError || isSyncTemporaryPath(source) || isSyncTemporaryPath(destination)) return;
     try {
       this.engine?.recordRename(source, destination);
       await this.saveCheckpoint();

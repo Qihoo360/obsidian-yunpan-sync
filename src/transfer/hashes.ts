@@ -1,5 +1,6 @@
 export const CLOUD_BLOCK_SIZE = 512 * 1024;
 import type { BinarySource } from "./file-io.js";
+import { StaleTaskError } from "./local-change.js";
 import { WorkScheduler } from "../sync/work-scheduler.js";
 
 export interface CloudBlockHash {
@@ -50,7 +51,7 @@ export async function hashSource(source: BinarySource, check: () => void = () =>
     check();
     const size = Math.min(CLOUD_BLOCK_SIZE, source.size - offset);
     const bytes = await work.waitFor(() => source.read(offset, size));
-    if (bytes.length !== size) throw new Error("Local file size changed while hashing");
+    if (bytes.length !== size) throw new StaleTaskError("Local file size changed while hashing");
     blocks.push({ index, offset, size, hash: await sha1(bytes) });
     progress(offset + size);
     await work.step();

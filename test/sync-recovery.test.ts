@@ -55,6 +55,102 @@ function adapterFixture() {
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
 
 describe("durable synchronization recovery", () => {
+  it("shares download checkpoints while persisting all claims before dispatch and all completions before return", async () => {
+    const db = await database();
+    for (let i = 0; i < 10; i++) db.enqueue({ id: String(i), kind: "download", path: i + ".png", payload: {} });
+    const snapshots: Uint8Array[] = [];
+    const durableClaims = new Set<string>();
+    const checkpoint = async () => {
+      for (const task of db.listPendingTasks()) if (task.state === "running") durableClaims.add(task.id);
+      snapshots.push(db.export());
+    };
+    const execute = vi.fn(async (task: { id: string }) => { expect(durableClaims.has(task.id)).toBe(true); });
+    const runner = new TaskRunner(db, { download: execute }, {
+      checkpoint, concurrency: 5, batchDownload: () => true,
+    });
+    expect(await runner.drain()).toBe(10);
+    expect(execute).toHaveBeenCalledTimes(10);
+    expect(snapshots).toHaveLength(3); // initial claims, completions + next claims, final completions
+    expect((await database(snapshots.at(-1))).listPendingTasks()).toHaveLength(0);
+  });
+
+  it("flushes a partial batch when the mobile app pauses with timers suspended", async () => {
+    const db = await database();
+    for (let i = 0; i < 6; i++) db.enqueue({ id: String(i), kind: "download", path: i + ".png", payload: {} });
+    vi.useFakeTimers();
+    const stop = new AbortController();
+    const saved: string[][] = [];
+    let firstDone!: () => void;
+    const ready = new Promise<void>(resolve => { firstDone = resolve; });
+    const calls: string[] = [];
+    const runner = new TaskRunner(db, { download: async task => {
+      calls.push(task.id);
+      if (task.id === "0") return;
+      await new Promise<void>(resolve => stop.signal.addEventListener("abort", () => resolve(), { once: true }));
+      throw new Error("request aborted");
+    } }, { concurrency: 5, signal: stop.signal, batchDownload: () => true,
+      checkpoint: async () => { saved.push(db.listPendingTasks().map(task => task.state)); },
+      onTaskSettled: () => firstDone() });
+    const pending = runner.drain();
+    await ready;
+    await Promise.resolve(); // the next claim is waiting for the rest of the batch
+    stop.abort();
+    await pending;
+    expect(calls).toHaveLength(5);
+    expect(db.listPendingTasks().map(task => task.id)).toEqual(["1", "2", "3", "4", "5"]);
+    expect(saved.at(-1)).toEqual(Array(5).fill("queued"));
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each([1, 2])("stops sibling downloads on a shared checkpoint failure at save %i", async failAt => {
+    const db = await database();
+    for (let i = 0; i < 10; i++) db.enqueue({ id: String(i), kind: "download", path: i + ".png", payload: {} });
+    const execute = vi.fn(async () => {});
+    let saves = 0;
+    const runner = new TaskRunner(db, { download: execute }, { concurrency: 5, batchDownload: () => true,
+      checkpoint: async () => { if (++saves === failAt) throw new Error("ENOSPC"); } });
+    await expect(runner.drain()).rejects.toMatchObject({ kind: "space" });
+    expect(execute).toHaveBeenCalledTimes(failAt === 1 ? 0 : 5);
+    expect(db.listFailedTasks()).toEqual([]);
+    expect(saves).toBe(failAt);
+  });
+
+  it.each(["v2", "legacy"])("verifies new single-block %s downloads without writing a resume cache", async protocol => {
+    const { adapter, files, folders } = adapterFixture();
+    const db = await database();
+    const bytes = new Uint8Array([1, 2, 3]);
+    const hash = (await cloudFileHashes(bytes)).fileHash;
+    const api = { call: vi.fn(async () => ({ https: "https://down1.yunpan.360.cn/intf.php",
+      fhash: hash, fsize: bytes.length, chunk_size: protocol === "v2" ? bytes.length : 0 })) };
+    const store = { callJson: vi.fn(async () => ({ block_info: [{ bhash: "block", bidx: 0 }] })),
+      download: vi.fn(async () => bytes) };
+    const save = vi.fn(async () => {});
+    const resume = new DownloadCache(adapter as never, db, "account", "task", save);
+    const downloader = new DownloadMachine(api as never, () => store);
+    expect(await downloader.download({ path: "/Root/image.png", resume })).toEqual(bytes);
+    store.download.mockResolvedValueOnce(new Uint8Array([3, 2, 1]));
+    await expect(downloader.download({ path: "/Root/image.png", resume })).rejects.toThrow(/hash verification/);
+    expect([files.size, folders.size, db.downloadStates().length, save.mock.calls.length]).toEqual([0, 0, 0, 0]);
+  });
+
+  it("reuses a previously saved single block after upgrading", async () => {
+    const { adapter } = adapterFixture();
+    const db = await database();
+    const bytes = new Uint8Array([1, 2, 3]);
+    const hash = (await cloudFileHashes(bytes)).fileHash;
+    const path = "/Root/image.png";
+    const old = new DownloadCache(adapter as never, db, "account", "task", async () => {});
+    await old.prepare(JSON.stringify([path, "node", hash, bytes.length, 512]));
+    await old.write(0, bytes);
+    const resumed = new DownloadCache(adapter as never, await database(db.export()), "account", "task", async () => {});
+    const api = { call: vi.fn(async () => ({ https: "https://down1.yunpan.360.cn/intf.php",
+      fhash: hash, fsize: bytes.length, chunk_size: 512 })) };
+    const store = { callJson: vi.fn(), download: vi.fn() };
+    const downloader = new DownloadMachine(api as never, () => store);
+    expect(await downloader.download({ path, nid: "node", resume: resumed })).toEqual(bytes);
+    expect(store.download).not.toHaveBeenCalled();
+  });
+
   it("stops all workers if claiming a task reveals a corrupt table", async () => {
     const db = await database();
     db.enqueue({ id: "a", kind: "upload", path: "a.md", payload: {} });
@@ -447,6 +543,87 @@ describe("durable synchronization recovery", () => {
 });
 
 describe("account request scheduling", () => {
+  it("overlaps at most three download lookups, keeping writes and index work exclusive", async () => {
+    vi.useFakeTimers();
+    const starts: number[] = [];
+    const overlap: string[] = [];
+    let active = 0, peak = 0;
+    const transport = vi.fn(async ({ url }: { url: string }) => {
+      const method = new URL(url).searchParams.get("method")!;
+      if (active && method !== "Sync.getDownloadInfo") overlap.push(method);
+      starts.push(Date.now());
+      peak = Math.max(++active, peak);
+      await new Promise(resolve => setTimeout(resolve, 210));
+      active--;
+      return { status: 200, json: { errno: 0, data: {} } };
+    });
+    const client = new OpenApiClient({ baseUrl: "https://openapi.eyun.360.cn/intf.php", accessToken: () => "access", qid: () => "42",
+      signingSecret: () => "test", transport });
+    const pending = Promise.all([...Array.from({ length: 7 }, (_, nid) => client.call("Sync.getDownloadInfo", { nid })),
+      client.call("File.mkdir", { fname: "/folder/" }), client.call("User.getVersion", {})]);
+    await vi.runAllTimersAsync();
+    await pending;
+    expect(peak).toBe(3);
+    expect(overlap).toEqual([]);
+    expect(starts[1]! - starts[0]!).toBe(50);
+    expect(starts[2]! - starts[1]!).toBe(50);
+    expect(starts[3]! - starts[0]!).toBeGreaterThanOrEqual(210);
+  });
+
+  it.each(["http", "business"])("falls back to serial pacing after a %s limit and restores the download pace", async mode => {
+    vi.useFakeTimers();
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    const scheduler = new RequestScheduler();
+    const starts: number[] = [];
+    const transport = vi.fn(async () => {
+      starts.push(Date.now());
+      if (starts.length === 1) {
+        await new Promise(resolve => setTimeout(resolve, 20));
+        return mode === "http" ? { status: 429, json: null } : { status: 200, json: { errno: 1, errmsg: "request frequently" } };
+      }
+      return { status: 200, json: { errno: 0, data: {} } };
+    });
+    const client = new OpenApiClient({ baseUrl: "https://openapi.eyun.360.cn/intf.php", accessToken: () => "access", qid: () => "42",
+      signingSecret: () => "test", transport, scheduler });
+    const run = () => Promise.all([1, 2, 3].map(nid => client.call("Sync.getDownloadInfo", { nid })));
+    const pending = run();
+    await vi.advanceTimersByTimeAsync(25);
+    const storeReady = vi.fn();
+    const store = scheduler.wait().then(storeReady);
+    await vi.advanceTimersByTimeAsync(990);
+    expect(starts).toHaveLength(1);
+    expect(storeReady).not.toHaveBeenCalled();
+    await vi.runAllTimersAsync(); await pending; await store;
+    expect(starts).toHaveLength(4);
+    expect(starts[1]! - starts[0]!).toBeGreaterThanOrEqual(1020);
+    expect(starts[2]! - starts[1]!).toBeGreaterThanOrEqual(200);
+    await vi.advanceTimersByTimeAsync(60_000);
+    const later = run();
+    await vi.runAllTimersAsync(); await later;
+    expect(starts[5]! - starts[4]!).toBe(50);
+  });
+
+  it("releases download slots after cancellation without dispatching queued requests", async () => {
+    vi.useFakeTimers();
+    const stop = new AbortController();
+    const transport = vi.fn(async () => {
+      await new Promise(resolve => setTimeout(resolve, 500));
+      return { status: 200, json: { errno: 0, data: {} } };
+    });
+    const client = new OpenApiClient({ baseUrl: "https://openapi.eyun.360.cn/intf.php", accessToken: () => "access", qid: () => "42",
+      signingSecret: () => "test", transport });
+    const pending = Promise.allSettled(Array.from({ length: 6 }, (_, nid) =>
+      client.call("Sync.getDownloadInfo", { nid }, undefined, stop.signal)));
+    await vi.advanceTimersByTimeAsync(120);
+    stop.abort();
+    await vi.runAllTimersAsync();
+    expect((await pending).every(outcome => outcome.status === "rejected")).toBe(true);
+    expect(transport).toHaveBeenCalledTimes(3);
+    const next = client.call("User.getVersion", {});
+    await vi.runAllTimersAsync();
+    await expect(next).resolves.toEqual({});
+  });
+
   it("serializes metadata and spaces request starts by 200 milliseconds", async () => {
     vi.useFakeTimers();
     const scheduler = new RequestScheduler();

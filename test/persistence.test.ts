@@ -79,6 +79,69 @@ async function snapshot(lastSuccess: number) {
 }
 
 describe("snapshot recovery", () => {
+  it("compacts legacy attachment bases once, keeping text, sync metadata and unfinished work", async () => {
+    const adapter = new MemoryAdapter();
+    const SQL = await initSqlJs({ locateFile: () => "node_modules/sql.js/dist/sql-wasm.wasm" });
+    const raw = new SQL.Database(await snapshot(7));
+    raw.run("DELETE FROM sync_state WHERE key='text_bases_v1'");
+    raw.run("INSERT INTO sync_base VALUES('image.PNG','2','photo',2097152,1,'file',3)");
+    raw.run("INSERT INTO sync_base_content VALUES('image.PNG','photo',zeroblob(2097152))");
+    raw.run("INSERT INTO sync_base_content VALUES('large.md','large',zeroblob(1048577))");
+    raw.run("INSERT INTO sync_base_content VALUES('not-text.md','bad',X'FF80'), ('with-nul','bad',X'410042')");
+    raw.run("INSERT INTO sync_base_content VALUES('note.md','hash',X'616263')");
+    adapter.files.set(main, raw.export().slice());
+    raw.close();
+
+    const first = await DatabasePersistence.open(adapter as never, dir);
+    expect(first.database.getBase("image.PNG")).toMatchObject({ hash: "photo", size: 2097152, version: 3 });
+    for (const path of ["image.PNG", "large.md", "not-text.md", "with-nul"]) {
+      expect(first.database.getBaseContent(path)).toBeUndefined();
+    }
+    expect(first.database.getBaseContent("NOTE.md", "HASH")).toEqual(new TextEncoder().encode("abc"));
+    expect(first.database.getLastSuccessfulSync()).toBe(7);
+    expect(first.database.listPendingTasks().map(task => task.id)).toEqual(["unfinished"]);
+    await first.close();
+    expect(adapter.files.get(main)!.byteLength).toBeLessThan(512 * 1024);
+    const writes = adapter.writes;
+    const second = await DatabasePersistence.open(adapter as never, dir);
+    expect(second.database.getBaseContent("note.md")).toEqual(new TextEncoder().encode("abc"));
+    await second.close();
+    expect(adapter.writes).toBe(writes);
+  });
+
+  it("retains a legacy database and its download journal if the first compacted save fails", async () => {
+    const adapter = new MemoryAdapter();
+    const first = await DatabasePersistence.open(adapter as never, dir);
+    first.database.setDownloadState({ taskId: "file", binding: "bound", identity: "same" });
+    await first.save();
+    const hash = "a".repeat(64);
+    first.database.saveDownloadBlock("file", 0, hash, 100);
+    await first.save("block");
+    expect(adapter.files.has(progress)).toBe(true);
+    await first.close(false);
+    const SQL = await initSqlJs({ locateFile: () => "node_modules/sql.js/dist/sql-wasm.wasm" });
+    const raw = new SQL.Database(adapter.files.get(main));
+    raw.run("DELETE FROM sync_state WHERE key='text_bases_v1'");
+    raw.run("INSERT INTO sync_base_content VALUES('legacy.pdf','old',zeroblob(524288))");
+    const previous = raw.export().slice();
+    raw.close();
+    adapter.files.set(main, previous);
+    const migrated = await DatabasePersistence.open(adapter as never, dir);
+    expect(migrated.database.downloadBlock("file", 0)).toEqual({ hash, size: 100 });
+    adapter.failReplacement = true;
+    await expect(migrated.save()).rejects.toThrow();
+    await migrated.close(false);
+    expect(adapter.files.get(main)).toBe(previous);
+    expect(adapter.files.has(progress)).toBe(true);
+    const retry = await DatabasePersistence.open(adapter as never, dir);
+    expect(retry.database.downloadBlock("file", 0)).toEqual({ hash, size: 100 });
+    await retry.close();
+    expect(adapter.files.get(main)!.length).toBeLessThan(previous.length / 2);
+    const restarted = await DatabasePersistence.open(adapter as never, dir);
+    expect(restarted.database.downloadBlock("file", 0)).toEqual({ hash, size: 100 });
+    await restarted.close();
+  });
+
   it("persists the required rescan across a second restart before logging in", async () => {
     const adapter = new MemoryAdapter();
     adapter.files.set(backup, await snapshot(7));

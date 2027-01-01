@@ -6,6 +6,10 @@
 
 Access Token、云盘 Token、OAuth Code 和待完成的桌面及移动授权信息存储于 Obsidian Secret Storage；普通偏好由 Obsidian 保存。索引、任务、失败信息、冲突及最后成功时间保存在插件目录的 `sync.sqlite`。插件自身目录排除在同步范围之外。
 
+三方合并会在本地 `sync.sqlite` 中保存上次同步的可合并 UTF-8 文本，每份最多 1 MiB。图片、PDF 等附件只在同步基线中保留路径、大小、时间、哈希和云端标识等元数据。升级时自动清理旧的附件正文缓存。未完成的多分块下载会在笔记库的 `.yunpan-sync/downloads/` 中暂存文件块，供断点续传使用。
+
+For three-way merging, the local `sync.sqlite` database retains the last synchronized version of eligible UTF-8 text, up to 1 MiB per file. Baselines for attachments such as images and PDFs retain metadata only. The upgrade removes old attachment contents from the baseline cache. Incomplete multi-block downloads temporarily store file blocks in `.yunpan-sync/downloads/` within the vault for resuming transfers.
+
 分块传输时，同目录的 `sync.sqlite.progress` 临时记录任务 ID、传输方向、块序号、下载块大小与摘要以及校验值，便于中断后续传。该文件不包含文件正文或授权凭据，进度合入主库后会清理。
 
 During transfers, `sync.sqlite.progress` temporarily stores task IDs, transfer directions, block numbers, download block sizes and hashes, and a checksum in the same excluded directory. It contains no file contents or credentials. The plugin removes it after saving the progress to the main database.

@@ -1,5 +1,6 @@
 import { Platform, type DataAdapter } from "obsidian";
 import { normalizeVaultPath } from "../domain/paths.js";
+import { readLocal, StaleTaskError } from "./local-change.js";
 
 export interface BinarySource {
   size: number;
@@ -78,9 +79,9 @@ export async function openDesktopSource(adapter: DataAdapter, path: string): Pro
     const before = await handle.stat();
     if (!before.isFile()) throw new Error(`Not a file: ${path}`);
     const assertUnchanged = async () => {
-      const current = await fs.stat(target);
+      const current = await readLocal(path, () => fs.stat(target));
       if (current.size !== before.size || current.mtimeMs !== before.mtimeMs || current.ctimeMs !== before.ctimeMs || current.ino !== before.ino) {
-        throw new Error(`Local file changed while reading: ${path}`);
+        throw new StaleTaskError(`Local file changed while reading: ${path}`);
       }
     };
     return { size: before.size, assertUnchanged, close: () => handle.close(),
@@ -89,7 +90,7 @@ export async function openDesktopSource(adapter: DataAdapter, path: string): Pro
         let read = 0;
         while (read < length) {
           const result = await handle.read(bytes, read, length - read, offset + read);
-          if (!result.bytesRead) throw new Error(`Local file changed while reading: ${path}`);
+          if (!result.bytesRead) throw new StaleTaskError(`Local file changed while reading: ${path}`);
           read += result.bytesRead;
         }
         return bytes;

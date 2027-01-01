@@ -3,6 +3,7 @@ import type { Checkpoint, SyncDatabase } from "../storage/database.js";
 import { md5 } from "../net/signing.js";
 
 export interface DownloadResume {
+  shouldCache?(blocks: number): boolean;
   prepare(identity: string): Promise<void>;
   read(index: number): Promise<Uint8Array | undefined>;
   write(index: number, bytes: Uint8Array): Promise<void>;
@@ -39,21 +40,29 @@ export class DownloadCache implements DownloadResume {
   private recoveryAttempted = false;
   constructor(private readonly adapter: DataAdapter, private readonly database: SyncDatabase,
     private readonly binding: string, private readonly taskId: string,
-    private readonly checkpoint: Checkpoint) {
+    private readonly checkpoint: Checkpoint,
+    private readonly saveSession: () => Promise<void> = checkpoint) {
     this.directory = `.yunpan-sync/downloads/${md5(`${binding}\n${taskId}`)}`;
+  }
+
+  shouldCache(blocks: number): boolean {
+    // A new single request has no intermediate block to resume. Respect
+    // existing sessions, including those written by older plugin versions.
+    return blocks > 1 || Boolean(this.database.downloadState(this.taskId));
   }
 
   async prepare(identity: string): Promise<void> {
     this.identity = identity;
-    const old = this.database.downloadStates().find(state => state.taskId === this.taskId);
+    const old = this.database.downloadState(this.taskId);
     if (old && (old.binding !== this.binding || old.identity !== identity)) {
       await new DownloadCache(this.adapter, this.database, old.binding, this.taskId, this.checkpoint).clear();
       // Never reuse another account's or cloud file's blocks, even if cleanup failed.
       this.database.clearDownload(this.taskId);
     }
     await this.withRecovery(() => this.ensureDirectories());
+    if (old?.binding === this.binding && old.identity === identity) return;
     this.database.setDownloadState({ taskId: this.taskId, binding: this.binding, identity });
-    await this.checkpoint();
+    await this.saveSession();
   }
 
   async read(index: number): Promise<Uint8Array | undefined> {
@@ -80,17 +89,21 @@ export class DownloadCache implements DownloadResume {
   }
 
   async clear(): Promise<void> {
-    if (!this.database.downloadStates().some(state => state.taskId === this.taskId && state.binding === this.binding)) return;
+    if (await this.clearBeforeTaskCheckpoint()) await this.checkpoint();
+  }
+
+  /** The caller must persist a successful cleanup with the task outcome. */
+  async clearBeforeTaskCheckpoint(): Promise<boolean> {
+    if (this.database.downloadState(this.taskId)?.binding !== this.binding) return false;
     try { await this.clearGeneratedDirectory(); }
     catch (error) {
       // Retain state for a later sweep, without blocking completed transfers,
       // logout, directory selection or account changes.
       console.warn("[360AI Cloud Sync] Download cache cleanup deferred", error);
-      return;
+      return false;
     }
     this.database.clearDownload(this.taskId);
-    // Database persistence is critical, unlike disposable cache cleanup.
-    await this.checkpoint();
+    return true;
   }
 
   private blockPath(index: number): string {

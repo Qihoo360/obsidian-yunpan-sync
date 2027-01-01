@@ -1,6 +1,7 @@
 import type { BindParams, Database, Statement } from "sql.js";
 import type { SyncSnapshot } from "../domain/planner.js";
 import { normalizeVaultPath } from "../domain/paths.js";
+import { isMergeBase, mayStoreMergeBase } from "../domain/text-merge.js";
 
 export const DATABASE_VERSION = 2;
 export const BLOCK_BATCH_SIZE = 8;
@@ -208,11 +209,34 @@ export class SyncDatabase {
       });
     }
     this.db.run("CREATE INDEX IF NOT EXISTS remote_nodes_path_nocase ON remote_nodes(path COLLATE NOCASE)");
+    this.db.run("CREATE INDEX IF NOT EXISTS sync_base_content_nocase ON sync_base_content(path COLLATE NOCASE)");
+    this.pruneLegacyMergeBases();
     // Preserve the previous successful time before retiring legacy storage.
     if (this.db.exec("SELECT name FROM sqlite_master WHERE type='table' AND name='logs'").length) {
       this.db.run("INSERT OR IGNORE INTO sync_state(key,value) SELECT 'last_success',MAX(at) FROM logs WHERE level='info' AND phase='idle' AND message IN ('同步完成','已是最新') HAVING MAX(at) IS NOT NULL");
       this.db.run("DROP TABLE logs");
     }
+  }
+
+  // Older versions stored whole attachments in every SQLite snapshot. Keep
+  // the schema compatible and compact only once, before the next atomic save.
+  private pruneLegacyMergeBases(): void {
+    if (this.db.exec("SELECT 1 FROM sync_state WHERE key='text_bases_v1'").length) return;
+    const rows = this.db.exec("SELECT rowid,path,length(content) FROM sync_base_content")[0]?.values ?? [];
+    let removed = false;
+    this.transaction(() => {
+      for (const [id, path, size] of rows) {
+        // Don't materialize old binary BLOBs or hold multiple text files in JS.
+        if (mayStoreMergeBase(String(path), Number(size))) {
+          const bytes = this.db.exec("SELECT content FROM sync_base_content WHERE rowid=?", [Number(id)])[0]?.values[0]?.[0];
+          if (bytes instanceof Uint8Array && isMergeBase(String(path), bytes)) continue;
+        }
+        this.db.run("DELETE FROM sync_base_content WHERE rowid=?", [Number(id)]);
+        removed = true;
+      }
+      this.db.run("INSERT INTO sync_state VALUES('text_bases_v1',1)");
+    });
+    if (removed) this.db.run("VACUUM");
   }
 
   transaction<T>(work: () => T): T {
@@ -268,6 +292,10 @@ export class SyncDatabase {
   downloadStates(): DownloadState[] {
     const result = this.db.exec("SELECT task_id,binding,identity FROM download_state")[0];
     return result?.values.map(row => ({ taskId: String(row[0]), binding: String(row[1]), identity: String(row[2]) })) ?? [];
+  }
+
+  downloadState(taskId: string): DownloadState | undefined {
+    return rowObject(this.db, "SELECT task_id AS taskId,binding,identity FROM download_state WHERE task_id=?", [taskId]);
   }
 
   setDownloadState(state: DownloadState): void {
@@ -481,6 +509,8 @@ export class SyncDatabase {
       $path: normalizedPath, $nid: snapshot.nid ?? null, $hash: snapshot.hash ?? null, $size: snapshot.size,
       $mtime: snapshot.mtime, $kind: snapshot.kind, $version: snapshot.version ?? null,
     });
+    this.db.run("DELETE FROM sync_base_content WHERE path=? COLLATE NOCASE AND hash IS NOT ? COLLATE NOCASE",
+      [normalizedPath, snapshot.kind === "file" ? snapshot.hash ?? null : null]);
   }
 
   getBase(path: string): SyncSnapshot | undefined {
@@ -518,16 +548,22 @@ export class SyncDatabase {
 
   putBaseContent(path: string, hash: string, content: Uint8Array): void {
     const normalizedPath = normalizeVaultPath(path);
+    if (!isMergeBase(normalizedPath, content)) return;
     this.db.run(`INSERT INTO sync_base_content(path,hash,content) VALUES($path,$hash,$content)
       ON CONFLICT(path) DO UPDATE SET hash=excluded.hash,content=excluded.content`, {
       $path: normalizedPath, $hash: hash, $content: content,
     });
   }
 
+  hasBaseContent(path: string, hash: string): boolean {
+    return this.db.exec("SELECT 1 FROM sync_base_content WHERE path=? COLLATE NOCASE AND hash=? COLLATE NOCASE LIMIT 1",
+      [normalizeVaultPath(path), hash]).length > 0;
+  }
+
   getBaseContent(path: string, hash?: string): Uint8Array | undefined {
     const normalizedPath = normalizeVaultPath(path);
     const row = rowObject<{ hash: unknown; content: unknown }>(this.db,
-      "SELECT hash,content FROM sync_base_content WHERE lower(path)=lower($path) LIMIT 1", { $path: normalizedPath });
+      "SELECT hash,content FROM sync_base_content WHERE path=$path COLLATE NOCASE LIMIT 1", { $path: normalizedPath });
     if (!row || (hash && String(row.hash).toLowerCase() !== hash.toLowerCase())) return undefined;
     return row.content instanceof Uint8Array ? new Uint8Array(row.content) : undefined;
   }
@@ -580,10 +616,12 @@ export class SyncDatabase {
         "UPDATE sync_base_content SET path=$temporary WHERE lower(path)=lower($path)",
         { $temporary: `${token}_c_${index}`, $path: oldPath },
       ));
-      contentMappings.forEach(({ newPath }, index) => this.db.run(
-        "UPDATE sync_base_content SET path=$destination WHERE path=$temporary",
-        { $destination: newPath, $temporary: `${token}_c_${index}` },
-      ));
+      contentMappings.forEach(({ newPath }, index) => {
+        const temporary = `${token}_c_${index}`;
+        if (mayStoreMergeBase(newPath, 0)) {
+          this.db.run("UPDATE sync_base_content SET path=? WHERE path=?", [newPath, temporary]);
+        } else this.db.run("DELETE FROM sync_base_content WHERE path=?", [temporary]);
+      });
     });
   }
 

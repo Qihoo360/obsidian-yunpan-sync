@@ -4,6 +4,7 @@ import type { StoreClientLike } from "./store-client.js";
 import { assertStoreUrl } from "../net/store-url.js";
 import { hashSource } from "./hashes.js";
 import { memorySource, type BinarySource } from "./file-io.js";
+import { StaleTaskError } from "./local-change.js";
 
 const DIRECT_UPLOAD_LIMIT = 512 * 1024;
 
@@ -59,7 +60,7 @@ export class UploadMachine {
     const size = source.size;
     const hashes = await hashSource(source, input.check, input.onHashProgress);
     if (input.expectedHash && hashes.fileHash.toLowerCase() !== input.expectedHash.toLowerCase()) {
-      throw new Error(`Local file changed since sync planning: ${input.path}`);
+      throw new StaleTaskError(`Local file changed since sync planning: ${input.path}`);
     }
     const check = async () => { input.check?.(); await source.assertUnchanged(); };
     await check();

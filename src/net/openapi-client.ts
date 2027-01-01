@@ -175,7 +175,7 @@ export class OpenApiClient {
             this.scheduler.coolDown(transientAttempt);
           }
           return result;
-        }, checkCurrent);
+        }, checkCurrent, method === "Sync.getDownloadInfo" ? "download" : "serial");
         checkCurrent();
         status = response.status;
         if (response.status === 401 && !refreshed && this.options.refreshAccessToken) {

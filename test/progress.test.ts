@@ -123,6 +123,8 @@ describe("whole-run progress presentation", () => {
     expect(transferPresentation(transfer("done", "completed")).label).toBe("已完成");
     expect(transferPresentation(transfer("queue", "queued", 100)).percent).toBe(0);
     expect(transferPresentation(transfer("active", "transferring", 100)).percent).toBe(99);
+    expect(transferPresentation({ ...transfer("active", "transferring", 100), phase: "saving" }))
+      .toMatchObject({ label: "保存中", percent: 99 });
     expect(transferPresentation(transfer("bad", "failed", 35)).label).toBe("失败");
   });
 });

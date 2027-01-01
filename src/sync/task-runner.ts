@@ -4,13 +4,10 @@ import { CloudIdentityUnavailableError, OpenApiError } from "../net/openapi-clie
 import { syncRestrictionError } from "./quota.js";
 import { TaskSkippedError } from "./file-policy.js";
 import { DownloadCacheError } from "../transfer/download-cache.js";
+import { StaleTaskError } from "../transfer/local-change.js";
+export { StaleTaskError } from "../transfer/local-change.js";
 
-export type TaskExecutor = (task: SyncTask) => Promise<void>;
-
-/** The user's local file changed while a snapshot based task was running. */
-export class StaleTaskError extends Error {
-  constructor(message: string) { super(message); this.name = "StaleTaskError"; }
-}
+export type TaskExecutor = (task: SyncTask, checkpoint: () => Promise<void>) => Promise<void>;
 
 /** Only network/server throttling is safe to replay automatically. A rejected
  * name, permission, quota, or local mutation will not become valid by waiting. */
@@ -34,7 +31,10 @@ export interface TaskRunnerOptions {
   kinds?: TaskKind[];
   propagateErrors?: boolean;
   checkpoint?: () => Promise<void>;
+  /** Only ordinary file downloads can share a bounded checkpoint wait. */
+  batchDownload?: (task: SyncTask) => boolean;
   shouldCancel?: () => boolean;
+  signal?: AbortSignal;
   concurrency?: number;
   waitForRetries?: boolean;
   dependencies?: boolean;
@@ -56,6 +56,7 @@ export class TaskRunner {
   private readonly concurrency: number;
   private stopped = false;
   private storageError?: StorageError;
+  private downloadBatch?: { count: number; flush: () => void; saved: Promise<void> };
   private skipped = 0;
   private readonly options: TaskRunnerOptions;
 
@@ -79,11 +80,35 @@ export class TaskRunner {
         throw this.storageError;
       }
     };
-    this.shouldCancel = options.shouldCancel ?? (() => false);
+    this.shouldCancel = () => Boolean(options.signal?.aborted || options.shouldCancel?.());
     this.concurrency = Math.max(1, Math.min(32, Math.floor(options.concurrency ?? 1)));
   }
 
-  async runOne(): Promise<boolean> {
+  private downloadCheckpoint(): Promise<void> {
+    // Detach the group before saving so later mutations need their own
+    // snapshot even if a prior disk write is still in flight.
+    if (!this.downloadBatch) {
+      let release!: () => void;
+      const ready = new Promise<void>(resolve => { release = resolve; });
+      const flush = () => {
+        window.clearTimeout(timer);
+        this.options.signal?.removeEventListener("abort", flush);
+        this.downloadBatch = undefined;
+        release();
+      };
+      const timer = window.setTimeout(flush, 100);
+      // A mobile WebView can suspend timers as it enters the background.
+      this.options.signal?.addEventListener("abort", flush, { once: true });
+      this.downloadBatch = { count: 0, flush, saved: ready.then(this.checkpoint) };
+    }
+    const batch = this.downloadBatch;
+    if (++batch.count >= this.concurrency || this.stopped || this.shouldCancel()) batch.flush();
+    return batch.saved;
+  }
+
+  runOne(): Promise<boolean> { return this.runNext(); }
+
+  private async runNext(worker?: { pendingDownload: boolean }): Promise<boolean> {
     if (this.storageError) throw this.storageError;
     if (this.stopped || this.shouldCancel()) return false;
     let task: SyncTask | undefined;
@@ -106,13 +131,23 @@ export class TaskRunner {
       return true;
     }
     try {
-      await this.checkpoint();
+      const batch = worker && task.kind === "download" && this.options.batchDownload?.(task);
+      const checkpoint = batch ? () => this.downloadCheckpoint() : this.checkpoint;
+      await checkpoint();
+      if (worker) worker.pendingDownload = false;
       if (this.storageError) throw this.storageError;
-      await execute(task);
+      if (this.shouldCancel() || this.stopped) {
+        this.database.deferTask(task.id);
+        await this.checkpoint();
+        return false;
+      }
+      await execute(task, checkpoint);
       this.database.completeTask(task.id);
       this.options.onTaskSettled?.(task, "completed");
-      
-      await this.checkpoint();
+      // A successful ordinary download and this worker's next claim can be
+      // persisted together. No new work starts until that write succeeds.
+      if (batch) worker.pendingDownload = true;
+      else await this.checkpoint();
     } catch (error) {
       // A failed checkpoint says nothing about the outcome of a remote write.
       // Keep completed tasks done and reconcile interrupted tasks on resume.
@@ -179,17 +214,27 @@ export class TaskRunner {
     let reserved = 0;
     let processed = 0;
     const worker = async (): Promise<void> => {
-      while (reserved < limit) {
-        reserved++;
-        if (!await this.runOne()) {
-          reserved--;
-          return;
+      const state = { pendingDownload: false };
+      try {
+        while (reserved < limit) {
+          reserved++;
+          if (!await this.runNext(state)) {
+            reserved--;
+            return;
+          }
+          processed++;
         }
-        processed++;
+      } finally {
+        // Covers an empty queue, a drain limit, cancellation and retry waits.
+        if (state.pendingDownload && !this.storageError) await this.downloadCheckpoint();
       }
     };
     while (true) {
-      const outcomes = await Promise.allSettled(Array.from({ length: this.concurrency }, () => worker()));
+      const workers = Array.from({ length: this.concurrency }, () => worker());
+      // The initial claims are synchronous. Release a partial group immediately
+      // when some of the slots are uploads or the queue is nearly empty.
+      this.downloadBatch?.flush();
+      const outcomes = await Promise.allSettled(workers);
       if (this.storageError) throw this.storageError;
       const failure = outcomes.find((outcome): outcome is PromiseRejectedResult => outcome.status === "rejected");
       if (failure) throw failure.reason;

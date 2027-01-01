@@ -28,6 +28,7 @@ function unwrapDownloadInfo(response: DownloadInfo): DownloadInfo {
 }
 
 function concat(chunks: Uint8Array[], size: number): Uint8Array {
+  if (chunks.length === 1 && chunks[0]!.length === size) return chunks[0]!;
   const result = new Uint8Array(size);
   let offset = 0;
   for (const chunk of chunks) { result.set(chunk, offset); offset += chunk.length; }
@@ -78,16 +79,18 @@ export class DownloadMachine {
     const advertisedChunkSize = Number(info.chunk_size ?? 0);
     if (!Number.isSafeInteger(advertisedChunkSize) || advertisedChunkSize < 0) throw new Error("Invalid download chunk size");
     const chunkSize = Math.min(1024 * 1024, advertisedChunkSize);
+    let resume = input.resume;
     if (chunkSize > 0) {
-      await input.resume?.prepare(JSON.stringify([input.path, input.nid, info.fhash, size, chunkSize]));
+      if (resume?.shouldCache?.(Math.ceil(size / chunkSize)) === false) resume = undefined;
+      await resume?.prepare(JSON.stringify([input.path, input.nid, info.fhash, size, chunkSize]));
       for (let start = 0; start < size; start += chunkSize) {
         input.check?.();
         const end = Math.min(size - 1, start + chunkSize - 1);
         const index = start / chunkSize;
-        const saved = await input.resume?.read(index);
+        const saved = await resume?.read(index);
         const chunk = saved?.length === end - start + 1 ? saved : await store.download("Download.downloadBlockV2", { fhash: info.fhash, dt: info.dt ?? "", bsize: end - start + 1, filesize: size }, { start, end });
         if (chunk.length !== end - start + 1) throw new Error("Downloaded size does not match metadata");
-        if (chunk !== saved) await input.resume?.write(index, chunk);
+        if (chunk !== saved) await resume?.write(index, chunk);
         await accept(chunk);
       }
     } else if (size > 0) {
@@ -96,12 +99,13 @@ export class DownloadMachine {
       const blocks = (metadata.block_info ?? metadata.bmetas) as Array<Record<string, unknown>>;
       if (!Array.isArray(blocks)) throw new Error("Download.getMetaInfo returned no block list");
       blocks.sort((left, right) => Number(left.bidx ?? 0) - Number(right.bidx ?? 0));
-      await input.resume?.prepare(JSON.stringify([input.path, input.nid, info.fhash, size, blocks.map(block => [block.bhash, block.bidx])]));
+      if (resume?.shouldCache?.(blocks.length) === false) resume = undefined;
+      await resume?.prepare(JSON.stringify([input.path, input.nid, info.fhash, size, blocks.map(block => [block.bhash, block.bidx])]));
       for (const [index, block] of blocks.entries()) {
         input.check?.();
-        const saved = await input.resume?.read(index);
+        const saved = await resume?.read(index);
         const chunk = saved ?? await store.download("Download.downloadBlock", { bhash: block.bhash, dt: block.dt ?? info.dt ?? "" });
-        if (!saved) await input.resume?.write(index, chunk);
+        if (!saved) await resume?.write(index, chunk);
         await accept(chunk);
       }
     }
@@ -109,7 +113,7 @@ export class DownloadMachine {
     input.check?.();
     input.onStage?.("verify");
     if ((await hash.finish()).toLowerCase() !== info.fhash.toLowerCase()) {
-      await input.resume?.clear();
+      await resume?.clear();
       throw new Error("Downloaded file hash verification failed");
     }
     input.check?.();

@@ -6,6 +6,7 @@ export function isRateLimitError(error: unknown): boolean {
 /** Shared by one account's OpenAPI and Store clients. File bodies keep their own slots. */
 export class RequestScheduler {
   private tail: Promise<void> = Promise.resolve();
+  private readonly downloadLookups = new Set<Promise<void>>();
   private nextStart = 0;
   private cooldownUntil = 0;
   private limitAttempt = 0;
@@ -30,19 +31,38 @@ export class RequestScheduler {
       Date.now() + Math.min(30_000, 1000 * 2 ** exponent) + Math.floor(Math.random() * 250));
   }
 
-  async metadata<T>(request: () => Promise<T>, check: () => void = () => undefined): Promise<T> {
+  async metadata<T>(request: () => Promise<T>, check: () => void = () => undefined,
+    kind: "serial" | "download" = "serial"): Promise<T> {
     const previous = this.tail;
     let release!: () => void;
     this.tail = new Promise(resolve => { release = resolve; });
     await previous;
     try {
-      while (Date.now() < this.nextStart) {
+      // Reserve starts in FIFO order. Only independent download lookups may
+      // overlap. One limit (including one from Store) restores the original
+      // serial pacing for a minute across this account.
+      while (true) {
         check();
-        await new Promise(resolve => window.setTimeout(resolve, Math.min(100, this.nextStart - Date.now())));
+        const now = Date.now();
+        const delay = Math.max(this.nextStart, this.cooldownUntil) - now;
+        if (delay > 0) {
+          await new Promise(resolve => window.setTimeout(resolve, Math.min(100, delay)));
+          continue;
+        }
+        const parallel = kind === "download" && (!this.limitAttempt || now - this.lastLimitAt >= 60_000);
+        if (this.downloadLookups.size >= (parallel ? 3 : 1)) {
+          await Promise.race(this.downloadLookups);
+          continue; // Recheck cooldown and cancellation after every wait.
+        }
+        this.nextStart = now + (parallel ? Math.min(50, this.interval) : this.interval);
+        if (!parallel) return await request();
+        const result = request();
+        const remove = () => { this.downloadLookups.delete(done); };
+        const done = result.then(remove, remove);
+        this.downloadLookups.add(done);
+        // Let the next lookup reserve its slot while this response is in flight.
+        return result;
       }
-      await this.wait(check);
-      this.nextStart = Date.now() + this.interval;
-      return await request();
     } finally { release(); }
   }
 }

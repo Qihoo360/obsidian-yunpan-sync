@@ -2,7 +2,7 @@ import { isSuccessfulSyncMessage } from "./outcome.js";
 
 export type TransferDirection = "upload" | "download";
 export type TransferState = "queued" | "transferring" | "completed" | "failed";
-export type TransferPhase = "preparing" | "transferring" | "verifying";
+export type TransferPhase = "preparing" | "transferring" | "verifying" | "saving";
 
 export interface FileTransferProgress {
   id: string;
@@ -73,7 +73,8 @@ export function transferPresentation(transfer: FileTransferProgress): { percent:
   const labels: Record<TransferState, string> = { queued: "等待中", transferring: "同步中", failed: "失败", completed: "已完成" };
   const icons: Record<TransferState, string> = { queued: "clock", transferring: "refresh-cw", failed: "circle-alert", completed: "circle-check" };
   const label = transfer.state === "transferring" && transfer.phase === "preparing" ? "准备中"
-    : transfer.state === "transferring" && transfer.phase === "verifying" ? "校验中" : labels[transfer.state];
+    : transfer.state === "transferring" && transfer.phase === "verifying" ? "校验中"
+    : transfer.state === "transferring" && transfer.phase === "saving" ? "保存中" : labels[transfer.state];
   return { percent, label, icon: icons[transfer.state] };
 }
 

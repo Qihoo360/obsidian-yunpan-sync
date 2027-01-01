@@ -178,7 +178,8 @@ vi.mock("../src/storage/persistence.js", () => ({
         recoverInterruptedTasks() {}, taskCounts: () => ({ queued: 0, failed: 0 }),
         listFailedTasks: () => [], getLastSuccessfulSync: () => undefined,
         isBindingConfirmed: () => true,
-        downloadStates: () => [],
+        downloadStates: (): Array<{ taskId: string; binding: string; identity: string }> => [],
+        downloadState(taskId: string) { return this.downloadStates().find(state => state.taskId === taskId); },
         resetSyncState: vi.fn(), unconfirmBinding: vi.fn(),
       },
     }); },
@@ -667,6 +668,23 @@ describe("login settings and installation lifecycle", () => {
     (plugin as unknown as { restoreAccountDirectory(): void }).restoreAccountDirectory();
     expect(plugin.settings.remoteRoot).toBe("/folderA/");
     expect(plugin.settings.accountDirectories).toEqual({ "42:0": "/folderA/", "43:0": "/folderB/" });
+    await plugin.onunload();
+  });
+
+  it("does not checkpoint the plugin's own temporary renames but saves real vault renames", async () => {
+    harness.secrets.set(AUTH_SECRET_ID, JSON.stringify(storedAuth()));
+    const plugin = await loadPlugin();
+    const internal = plugin as unknown as { engine: { recordRename(source: string, destination: string): void };
+      onVaultRename(source: string, destination: string): Promise<void> };
+    const rename = vi.spyOn(internal.engine, "recordRename").mockImplementation(() => {});
+    harness.save.mockClear();
+    await internal.onVaultRename("image.png", ".yunpan-sync-123.part.backup");
+    await internal.onVaultRename("folder/.yunpan-sync-123.part", "folder/image.png");
+    expect(harness.save).not.toHaveBeenCalled();
+    expect(rename).not.toHaveBeenCalled();
+    await internal.onVaultRename("folder/image.png", "folder/new.png");
+    expect(rename).toHaveBeenCalledWith("folder/image.png", "folder/new.png");
+    expect(harness.save).toHaveBeenCalledTimes(1);
     await plugin.onunload();
   });
 

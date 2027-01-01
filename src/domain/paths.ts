@@ -1,8 +1,11 @@
 import * as obsidian from "obsidian";
 import type { FilterRule } from "../settings.js";
 
+const SYNC_TEMPORARY = /\.yunpan-sync-[^/]+\.(?:part|rename)(?:\.backup)?$/i;
+export function isSyncTemporaryPath(path: string): boolean { return SYNC_TEMPORARY.test(path); }
+
 const TEMP_FILE_PATTERNS = [
-  /\.yunpan-sync-[^/]+\.(?:part|rename)(?:\.backup)?$/i,
+  SYNC_TEMPORARY,
   /(?:^|\/)Thumbs\.db$/i,
   /(?:^|\/)desktop\.ini$/i,
   /(?:^|\/)~\$/,
