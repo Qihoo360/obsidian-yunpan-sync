@@ -198,6 +198,11 @@ vi.mock("../src/auth/oauth-desktop.js", () => ({
   },
 }));
 
+import initSqlJs from "sql.js";
+import { adapterFixture } from "./memory-adapter.js";
+import { SyncDatabase, type SyncTask } from "../src/storage/database.js";
+import { DownloadMachine } from "../src/transfer/download.js";
+import { cloudFileHashes } from "../src/transfer/hashes.js";
 import YunpanSyncPlugin from "../src/main.js";
 import { StorageError } from "../src/storage/errors.js";
 import { WORKSPACE_FILTER_RULES, WORKSPACE_FILTER_VERSION, DEFAULT_SETTINGS } from "../src/settings.js";
@@ -264,6 +269,85 @@ describe("login settings and installation lifecycle", () => {
     Object.assign(plugin, { engine });
     return { plugin, engine };
   };
+
+  it.each(["once", "settings"] as const)("resumes verified blocks through the manual sync policy dialog (%s)", async scope => {
+    const { plugin } = await recoveryPlugin("manual");
+    const SQL = await initSqlJs({ locateFile: () => "node_modules/sql.js/dist/sql-wasm.wasm" });
+    const db = new SyncDatabase(new SQL.Database());
+    const { files, adapter } = adapterFixture();
+    const bytes = new Uint8Array(150_000).fill(90);
+    const hash = (await cloudFileHashes(bytes)).fileHash;
+    const reads: number[] = [];
+    const api = { call: async (method: string) => {
+      if (method === "User.getVersion") return { ver: 1 };
+      if (method === "File.getList") return { total: 1, has_next_page: false,
+        node_list: [{ nid: "f", name: "book.bin", is_dir: 0, fsize: bytes.length, fhash: hash }] };
+      if (method === "Sync.getDownloadInfo") return { https: "https://down1.yunpan.360.cn/intf.php", fhash: hash,
+        fsize: bytes.length, chunk_size: 50_000 };
+      throw new Error(method);
+    } };
+    const downloader = new DownloadMachine(api as never, () => ({ callJson: vi.fn(), download: async (_method, _input, range) => {
+      reads.push(range!.start);
+      if (reads.length === 2) { engine.cancel(); throw new Error("request aborted"); }
+      return bytes.slice(range!.start, range!.end + 1);
+    } }));
+    const vault = { adapter, getAllLoadedFiles: () => [], getAbstractFileByPath: () => null };
+    const engine = new SyncEngine(vault as never, db, api as never, {} as never, downloader,
+      () => plugin.settings, "42:vault", () => {}, undefined, undefined, async () => ({ isVip: true }));
+    const choose = vi.fn(async () => ({ syncStrategy: "two-way", conflictStrategy: "clean-merge", scope }));
+    const ids: string[][] = [];
+    Object.assign(plugin, { engine, persistence: { database: db, save: harness.save }, chooseSyncPolicy: choose,
+      confirmSyncTasks: async (tasks: SyncTask[]) => {
+        ids.push(tasks.map(t => t.id));
+        return new Set(tasks.map(t => t.id));
+      } });
+    await plugin.syncNowManually();
+    expect(reads).toEqual([0, 50_000]);
+    expect(db.downloadBlock(ids[0]![0]!, 0)).toBeDefined();
+    await plugin.syncNowManually();
+    expect(choose).toHaveBeenCalledTimes(2);
+    expect(ids[1]).toEqual(ids[0]);
+    expect(reads).toEqual([0, 50_000, 50_000, 100_000]);
+    expect(files.get("book.bin")).toEqual(bytes);
+    expect(db.listPendingTasks()).toEqual([]);
+    expect(db.downloadStates()).toEqual([]);
+    db.close();
+  });
+
+  it("keeps an existing upload and a rename when retrying one failed item, even after cancelling the preview", async () => {
+    const { plugin, engine } = await recoveryPlugin("manual");
+    const SQL = await initSqlJs({ locateFile: () => "node_modules/sql.js/dist/sql-wasm.wasm" });
+    const db = new SyncDatabase(new SQL.Database());
+    db.enqueue({ id: "one", kind: "upload", path: "one", payload: {} });
+    db.enqueue({ id: "two", kind: "rename", path: "two", payload: { destination: "three" } });
+    db.saveTransferSession("one", { tid: "tid", endpoint: "test", ticket: "ticket", fileHash: "hash" });
+    db.completeTransferBlock("one", 0);
+    db.failTask("one", "network");
+    Object.assign(engine, { retryTask: (id: string) => db.retryTask(id) });
+    Object.assign(plugin, { persistence: { database: db, save: harness.save },
+      chooseSyncPolicy: async () => ({ syncStrategy: "receive-only", conflictStrategy: "clean-merge", scope: "settings" }),
+      confirmSyncTasks: async () => undefined });
+    engine.synchronize.mockImplementation(async (_, confirm) => !!await confirm!(db.listPendingTasks()));
+    await plugin.retryTask("one");
+    expect(engine.synchronize).toHaveBeenCalledOnce();
+    expect(db.listPendingTasks().map(t => t.id)).toEqual(["one", "two"]);
+    expect(db.getTransferSession("one")?.tid).toBe("tid");
+    expect(db.completedTransferBlocks("one")).toEqual(new Set([0]));
+    expect(plugin.settings.syncStrategy).toBe("two-way");
+    db.close();
+  });
+
+  it("cancels a pending vault debounce when switching to manual mode", async () => {
+    vi.useFakeTimers();
+    const { plugin, engine } = await recoveryPlugin();
+    await plugin.saveSettings();
+    const modify = harness.vaultOn.mock.calls.find(([event]) => event === "modify")![1] as (file: { path: string }) => void;
+    modify({ path: "n.md" });
+    plugin.settings.mode = "manual";
+    await plugin.saveSettings();
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(engine.synchronize).not.toHaveBeenCalled();
+  });
 
   it("does not start the scheduler or create a replacement database if startup detects corruption", async () => {
     harness.databaseOpen.mockImplementationOnce(() => { throw new Error("database disk image is malformed"); });
@@ -595,6 +679,28 @@ describe("login settings and installation lifecycle", () => {
     await plugin.syncNow();
     expect(choose).toHaveBeenCalledTimes(2);
     expect(synchronize).toHaveBeenCalledOnce();
+    await plugin.onunload();
+  });
+
+  it("does not start an old automatic request after switching to manual during directory validation", async () => {
+    const plugin = await loadPlugin();
+    plugin.settings.mode = "automatic";
+    plugin.settings.remoteRootSelected = true;
+    let release!: () => void;
+    const checking = new Promise<void>(resolve => { release = resolve; });
+    const api = { call: vi.fn().mockReturnValueOnce(checking).mockResolvedValue({}) };
+    const engine = { synchronize: vi.fn(async () => true), isRunning: () => false,
+      needsInitialConfirmation: () => false, cancel: vi.fn(), waitForIdle: vi.fn(async () => {}) };
+    Object.assign(plugin, { engine, api });
+    const first = plugin.syncNow(false, false);
+    expect(api.call).toHaveBeenCalledOnce();
+    plugin.settings.mode = "manual";
+    await plugin.saveSettings();
+    release();
+    await first;
+    expect(engine.synchronize).not.toHaveBeenCalled();
+    await plugin.syncNow(false, true);
+    expect(engine.synchronize).toHaveBeenCalledOnce();
     await plugin.onunload();
   });
 

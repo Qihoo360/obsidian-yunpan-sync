@@ -115,6 +115,18 @@ export class DatabasePersistence {
         await this.journal.compact();
         return;
       }
+      const summary = this.database.pendingScanSummary(changes);
+      if (summary) {
+        if (this.journaledChanges === changes) {
+          await Promise.all([this.files.check(), this.journal.check()]);
+          return;
+        }
+        const key = this.database.progressKey();
+        if (key && await this.journal.writeSummary(key, summary, this.files)) {
+          this.journaledChanges = changes;
+          return;
+        }
+      }
       if (allowBlocks && changes > 0 && changes < BLOCK_BATCH_SIZE) {
         const blocks = this.database.pendingBlocks();
         const key = this.database.progressKey();

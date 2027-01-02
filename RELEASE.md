@@ -1,5 +1,18 @@
 # 发布说明与检查 / Release notes and checklist
 
+## 1.0.20 — 同步保护、续传与移动端开销 / Safer sync and mobile recovery
+
+- 普通单向同步保留目标端独立编辑和删除，避免后续同步覆盖修改。改名、移动、历史任务和冲突操作同样遵守同步方向。
+- 预览明确标出删除、覆盖、目录替换和合并回写。涉及这些操作的预览需手动确认。取消预览保留同步基线，未确认的删除或覆盖不会在下一轮后台执行。
+- 删除目录前复查实际内容，先处理子项。修复桌面端清理空目录时反复报 `EISDIR` 的问题。删除前有新文件写入时保留目录。目录列表不完整时保护无法确认的路径。覆盖和回收前重新核对目标，反复变化的路径单独推迟。
+- 修正带冲突标记的合并遗漏原文、重复下载以及容量估算问题。文件与目录互换时确认最终类型后再更新同步记录。
+- 手动同步和单项重试复用兼容的续传记录。移动端减少无变化扫描的读取和整库写入，并根据预计传输大小调整并发。
+- 清理较早的普通已完成任务，加快大型队列调度。同步总结区分已处理、按规则排除和其他跳过项，手机预览分行展示操作与路径。
+
+**验证范围** 本地自动化测试、模拟移动端升级和两库同步通过。另在 macOS 的 Obsidian 1.16.2 临时库中配合模拟云盘验证了目录删除、失败重试与中断升级。详见[验证记录](docs/sync-performance-verification.md)。本版本仍待手机真机与真实云盘联调。云端复核与写入之间仍存在并发修改窗口，移动端保存大文件仍需整文件缓冲。
+
+**English** One-way sync protects independent edits and deletions. Destructive previews require explicit confirmation. Desktop sync can now remove empty folders without repeated `EISDIR` errors and preserves files added during deletion. This update also improves conflict handling, manual resume and scoped retries. Mobile scans reuse recent verified metadata, large transfers share a size budget, and completed task history is bounded. Local tests, macOS tests with a simulated cloud service and simulated mobile upgrades passed. Physical mobile devices and the live service still need verification.
+
 ## 1.0.19 — 移动端文件变化与附件下载 / Mobile sync and attachment downloads
 
 - 扫描时遇到文件被改写、替换或短暂消失，会重新读取该文件。若文件持续变化，本轮跳过并展示路径，保留两端内容和同步基线。传输时发现新编辑会重新检测，保留其他任务的进度。
@@ -179,17 +192,17 @@ Desktop、Android 和 iOS 真实设备验收均已通过，记录见本文末尾
 ```bash
 npm ci --ignore-scripts
 npm run verify
-npm run check:release -- --tag=1.0.19
+npm run check:release -- --tag=1.0.20
 ```
 
 `npm run verify` 包含公开内容检查、测试和生产构建，成功后会生成 `main.js`。
 
 完成下方发布检查后，将本版本提交推送至仓库默认分支，再打开 [创建 GitHub Release](https://github.com/Qihoo360/obsidian-yunpan-sync/releases/new)：
 
-1. 选择包含本次版本修改的提交，创建标签 `1.0.19`，不要添加 `v` 前缀。
-2. Release 标题填写 `1.0.19`，说明使用上方版本说明，并保留实际验证状态和已知限制。
+1. 选择包含本次版本修改的提交，创建标签 `1.0.20`，不要添加 `v` 前缀。
+2. Release 标题填写 `1.0.20`，说明使用上方版本说明，并保留实际验证状态和已知限制。
 3. 将构建自同一提交的 `main.js`、`manifest.json`、`styles.css` 作为独立附件上传，同时附上 `LICENSE` 和 `THIRD_PARTY_NOTICES.md`。
-4. 确认标签、默认分支及附件中的 `manifest.json` 版本均为 `1.0.19`，附件齐全后发布 Release。
+4. 确认标签、默认分支及附件中的 `manifest.json` 版本均为 `1.0.20`，附件齐全后发布 Release。
 
 Obsidian 按 `manifest.json` 的版本号下载同名 GitHub Release 中的安装文件，只有源码或自动生成的源码压缩包不能替代上述附件。
 
@@ -199,7 +212,7 @@ Obsidian 按 `manifest.json` 的版本号下载同名 GitHub Release 中的安�
 2. 在真实 Obsidian Desktop、Android 和 iOS 上分别验收生产账号授权、首次任务确认、双向增删改、冲突、断网恢复和退出登录。模拟测试只验证受控协议；未验证平台不得宣称通过。
 3. 首次使用前备份 Vault。生产迁移会清除旧环境登录态与同步基线，并要求重新登录和确认目录，不删除笔记。
 4. 确认版本更新记录、已知限制和[隐私说明](PRIVACY.md)与本次行为相符，并检查仓库和服务链接可用。
-5. 构建后执行 `npm run check:release -- --tag=1.0.19`。版本标签必须与 manifest 完全一致，不加 `v` 前缀。
+5. 构建后执行 `npm run check:release -- --tag=1.0.20`。版本标签必须与 manifest 完全一致，不加 `v` 前缀。
 6. GitHub Release 上传 `main.js`、`manifest.json`、`styles.css`，同时提供 [LICENSE](LICENSE) 和 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。不上传用户设置、数据库、Token 或构建缓存。
 
 ## 隐私与许可 / Privacy and licensing

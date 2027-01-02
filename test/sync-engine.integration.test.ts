@@ -1,4 +1,10 @@
 import initSqlJs from "sql.js";
+import { readFileSync } from "node:fs";
+import { DatabasePersistence } from "../src/storage/persistence.js";
+
+vi.mock("sql.js/dist/sql-wasm.wasm", () => ({
+  default: new Uint8Array(readFileSync("node_modules/sql.js/dist/sql-wasm.wasm")),
+}));
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { Platform, TAbstractFile, TFile, TFolder } from "obsidian";
 import { SyncEngine } from "../src/sync/engine.js";
@@ -305,12 +311,13 @@ class MemoryCloud {
     throw new Error(`unexpected method ${method}`);
   } };
 
-  readonly uploader = { upload: async (input: { path: string; data: Uint8Array }): Promise<Record<string, unknown>> => {
+  readonly uploader = { upload: async (input: { path: string; data: Uint8Array; beforeCommit?: () => Promise<void> }): Promise<Record<string, unknown>> => {
     this.activeUploads++;
     this.peakUploads = Math.max(this.peakUploads, this.activeUploads);
     try {
       if (this.uploadDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, this.uploadDelayMs));
       if (input.path === this.failUploadPath) throw new Error("simulated upload failure");
+      await input.beforeCommit?.();
       const nid = await this.putFile(input.path, decoder.decode(input.data));
       return this.omitUploadNid ? {} : { nid };
     } finally {
@@ -370,7 +377,8 @@ describe("complete in-memory two-way synchronization", () => {
     read.mockClear();
     await synchronize(engine);
     for (const path of ["photo.PNG", "report.pdf"]) {
-      expect(read.mock.calls.filter(([name]) => name === path)).toHaveLength(1);
+      // The uploaded file already has a verified mobile scan. The download needs its first disk scan.
+      expect(read.mock.calls.filter(([name]) => name === path)).toHaveLength(path === "photo.PNG" ? 1 : 0);
       expect(db.getBaseContent(path)).toBeUndefined();
     }
     vault.putFile("note.md", "left\nb\nc\n");
@@ -565,8 +573,13 @@ describe("complete in-memory two-way synchronization", () => {
     await synchronize(engine);
     expect(lists).toBe(4);
     expect(vault.text("remote.md")).toBe("remote download");
-    expect(cloud.text("/Obsidian/local.md")).toBe("local upload");
+    // A missing name in an inconsistent listing could be an existing cloud file.
+    expect(cloud.text("/Obsidian/local.md")).toBeUndefined();
+    expect(db.getCursor("42:vault")?.snapshotComplete).toBe(false);
     expect(db.getBase("remote.md")).toBeDefined();
+    cloud.api.call = call;
+    await synchronize(engine);
+    expect(cloud.text("/Obsidian/local.md")).toBe("local upload");
     expect(db.listPendingTasks()).toHaveLength(0);
     expect(statuses.at(-1)).toMatchObject({ phase: "idle", failed: 0 });
     expect(statuses.every(status => !status.lastError && status.phase !== "error")).toBe(true);
@@ -1557,7 +1570,8 @@ describe("complete in-memory two-way synchronization", () => {
     await synchronize(engine);
 
     expect(listsAtUpload).toBe(2);
-    expect(cloud.listPaths).toEqual(["/Obsidian/", "/Obsidian/"]);
+    // The last read verifies the target at dispatch and never publishes a new cursor.
+    expect(cloud.listPaths).toEqual(["/Obsidian/", "/Obsidian/", "/Obsidian/"]);
     expect(cloud.text("/Obsidian/upload.md")).toBe("local upload");
     expect(db.getCursor("42:vault")).toMatchObject({ gsp: "exists:3", remoteVersion: 3, snapshotComplete: true });
     expect(db.getBase("upload.md")?.nid).toBeDefined(); expect(db.listPendingTasks()).toEqual([]);
@@ -1581,7 +1595,8 @@ describe("complete in-memory two-way synchronization", () => {
     settings.remoteRoot = "/New/Nested/"; vault.putFile("note.md", "new");
     await synchronize(engine);
     expect(cloud.text("/New/Nested/note.md")).toBe("new");
-    expect(cloud.listPaths).toEqual(["/New/Nested/"]);
+    // Both the missing-directory probe and the final write check stay in scope.
+    expect(cloud.listPaths).toEqual(["/New/Nested/", "/New/Nested/"]);
     expect(cloud.calls.some(method => method.startsWith("Incr."))).toBe(false);
   });
 
@@ -2110,6 +2125,7 @@ describe("complete in-memory two-way synchronization", () => {
     vault.putFile("busy.md", "base");
     await synchronize(engine);
     const base = db.getBase("busy.md");
+    engine.invalidateLocal("busy.md"); // Vault modify/delete notification starts a fresh scan.
     const read = vault.adapter.readBinary;
     let attempts = 0;
     vault.adapter.readBinary = async path => {
@@ -3053,5 +3069,721 @@ describe("complete in-memory two-way synchronization", () => {
     expect(cloud.paths()).toEqual(["0.md", "1.md", "2.md", "3.md", "5.md", "6.md", "7.md", "8.md"]);
     expect(db.listFailedTasks()).toEqual([expect.objectContaining({ kind: "upload", path: "4.md", state: "failed" })]);
     expect(statuses.at(-1)?.failed).toBe(1);
+  });
+});
+
+async function sharedNote(contents = "a\nb\nc\n", name = "note.md") {
+  const h = await harness();
+  h.vault.putFile(name, contents);
+  await h.cloud.putFile("/Obsidian/" + name, contents);
+  await synchronize(h.engine);
+  return h;
+}
+
+describe("one-way boundaries and review safety", () => {
+  it.each(["receive-only", "send-only"] as const)("keeps both edits and their common base across repeated %s", async mode => {
+    const { vault, cloud, db, settings, engine } = await sharedNote();
+    settings.syncStrategy = mode;
+    const base = db.getBase("note.md");
+    vault.putFile("note.md", "LOCAL\nb\nc\n");
+    await cloud.putFile("/Obsidian/note.md", "a\nb\nCLOUD\n");
+    for (const rebuild of [false, false, true]) {
+      expect(await engine.synchronize(rebuild)).toBe(true);
+      expect(vault.text("note.md")).toBe("LOCAL\nb\nc\n");
+      expect(cloud.text("/Obsidian/note.md")).toBe("a\nb\nCLOUD\n");
+      expect(db.getBase("note.md")).toEqual(base);
+      expect(db.listPendingTasks()).toHaveLength(0);
+    }
+    settings.syncStrategy = "two-way";
+    await synchronize(engine);
+    expect(vault.text("note.md")).toBe("LOCAL\nb\nCLOUD\n");
+  });
+
+  it.each(["receive-only", "send-only"] as const)("never splits or uploads independently edited attachments during %s", async mode => {
+    const { vault, cloud, db, settings, engine } = await sharedNote("original", "photo.png");
+    settings.syncStrategy = mode;
+    vault.putFile("photo.png", "local");
+    await cloud.putFile("/Obsidian/photo.png", "remote");
+    const upload = vi.spyOn(cloud.uploader, "upload");
+    const download = vi.spyOn(cloud.downloader, "download");
+    await engine.synchronize();
+    expect(upload).not.toHaveBeenCalled();
+    expect(download).not.toHaveBeenCalled();
+    expect(vault.paths()).toEqual(["photo.png"]);
+    expect(cloud.paths()).toEqual(["photo.png"]);
+    expect(db.listUnresolvedConflicts()).toEqual([]);
+  });
+
+  it.each(["receive-only", "send-only"] as const)("preserves independent destination deletions in %s", async mode => {
+    const { vault, cloud, settings, engine } = await sharedNote();
+    settings.syncStrategy = mode;
+    if (mode === "receive-only") vault.delete("note.md"); else cloud.remove("/Obsidian/note.md");
+    for (let i = 0; i < 2; i++) await engine.synchronize();
+    expect(vault.paths()).toEqual(mode === "receive-only" ? [] : ["note.md"]);
+    expect(cloud.paths()).toEqual(mode === "send-only" ? [] : ["note.md"]);
+  });
+
+  it.each(["receive-only", "receive-only-restore-local", "send-only", "send-only-overwrite-remote"] as const)(
+    "never applies destination renames back to the source in %s", async mode => {
+      const { vault, cloud, settings, engine } = await sharedNote();
+      settings.syncStrategy = mode;
+      const receive = mode.startsWith("receive");
+      if (receive) {
+        await vault.rename(vault.getFileByPath("note.md")!, "new.md");
+        engine.recordRename("note.md", "new.md");
+      } else cloud.rename("/Obsidian/note.md", "/Obsidian/new.md");
+      await engine.synchronize();
+      await engine.synchronize();
+      expect(receive ? cloud.paths() : vault.paths()).toEqual(["note.md"]);
+      const force = mode === "receive-only-restore-local" || mode === "send-only-overwrite-remote";
+      expect(receive ? vault.paths() : cloud.paths()).toEqual([force ? "note.md" : "new.md"]);
+    });
+
+  it.each(["clean-merge", "merge-with-markers", "local-wins"] as const)(
+    "does not write back a conflict if all uploads were deselected (%s)", async conflictStrategy => {
+      const { vault, cloud, settings, engine } = await sharedNote();
+      settings.conflictStrategy = conflictStrategy;
+      vault.putFile("note.md", "LOCAL\nb\nc\n");
+      await cloud.putFile("/Obsidian/note.md", "a\nb\nCLOUD\n");
+      const upload = vi.spyOn(cloud.uploader, "upload");
+      await engine.synchronize(false, async tasks => new Set(tasks.filter(t => t.kind !== "upload").map(t => t.id)));
+      expect(upload).not.toHaveBeenCalled();
+      expect(cloud.text("/Obsidian/note.md")).toBe("a\nb\nCLOUD\n");
+      expect(vault.text("note.md")).toBe("LOCAL\nb\nc\n");
+    });
+
+  it("does not revive an unchecked deletion on the next automatic sync, even after restart", async () => {
+    const { vault, cloud, db, settings, engine } = await harness();
+    vault.putFile("keep.md", "keep");
+    await cloud.putFile("/Obsidian/receive.md", "new");
+    settings.syncStrategy = "receive-only-restore-local";
+    await engine.synchronize(false, async tasks => new Set(tasks.filter(t => t.path === "receive.md").map(t => t.id)));
+    expect(vault.text("receive.md")).toBe("new");
+    const SQL = await initSqlJs({ locateFile: () => "node_modules/sql.js/dist/sql-wasm.wasm" });
+    const restored = new SyncDatabase(new SQL.Database(db.export()));
+    const restarted = new SyncEngine(vault as never, restored, cloud.api as never, cloud.uploader as never,
+      cloud.downloader as never, () => settings, "42:vault", () => {}, undefined, undefined, async () => cloud.quota);
+    await restarted.synchronize();
+    expect(vault.text("keep.md")).toBe("keep");
+    await synchronize(restarted);
+    expect(vault.text("keep.md")).toBeUndefined();
+  });
+
+  it.each(["edited", "new", "unchecked", "uncached", "replaced"] as const)(
+    "does not recursively trash a folder with %s content", async change => {
+      const { vault, cloud, engine } = await harness();
+      cloud.mkdir("/Obsidian/folder");
+      await cloud.putFile("/Obsidian/folder/a.md", "base");
+      await synchronize(engine);
+      cloud.remove("/Obsidian/folder");
+      if (change === "uncached") {
+        vault.loadedFilesOverride = vault.getAllLoadedFiles();
+        vault.putFile("folder/new.md", "unseen");
+      }
+      let first = true;
+      await engine.synchronize(false, async tasks => {
+        if (first) {
+          first = false;
+          if (change === "edited") vault.putFile("folder/a.md", "new content");
+          if (change === "new") vault.putFile("folder/new.md", "added");
+          if (change === "replaced") { vault.delete("folder"); vault.putFile("folder", "changed type"); }
+        }
+        return new Set(tasks.filter(t => change !== "unchecked" || t.path === "folder").map(t => t.id));
+      });
+      if (change === "new" || change === "uncached") expect(vault.text("folder/new.md")).toBe(change === "new" ? "added" : "unseen");
+      else if (change === "replaced") expect(vault.text("folder")).toBe("changed type");
+      else expect(vault.text("folder/a.md")).toBe(change === "edited" ? "new content" : "base");
+    });
+
+  it("does not accept a suspicious partial listing as a deletion or cache it as complete", async () => {
+    const { engine, cloud, vault, db } = await sharedNote("keep");
+    await cloud.putFile("/Obsidian/other.md", "new");
+    const orig = cloud.api.call;
+    let count = 0;
+    cloud.api.call = async <T>(method: string, input: Record<string, unknown>) => {
+      const response = await orig<T>(method, input);
+      if (method === "File.getList") {
+        count++;
+        const page = response as { node_list: Array<{ name: string }> };
+        page.node_list = page.node_list.filter(node => node.name !== "note.md");
+      }
+      return response;
+    };
+    await engine.synchronize();
+    expect(count).toBe(4);
+    expect(vault.text("note.md")).toBe("keep");
+    expect(db.getBase("note.md")).toBeTruthy();
+    expect(db.getCursor("42:vault")?.snapshotComplete).toBe(false);
+    cloud.api.call = orig;
+    await engine.synchronize();
+    expect(db.getCursor("42:vault")?.snapshotComplete).toBe(true);
+    expect(vault.text("note.md")).toBe("keep");
+    expect(vault.text("other.md")).toBe("new");
+  });
+
+  it("does not propagate an empty local listing when stat still finds the file", async () => {
+    const { engine, cloud, vault } = await sharedNote("keep");
+    vi.spyOn(vault.adapter, "list").mockResolvedValueOnce({ files: [], folders: [] });
+    await engine.synchronize();
+    expect(cloud.calls).not.toContain("File.syncRecycle");
+    expect(cloud.text("/Obsidian/note.md")).toBe("keep");
+  });
+});
+
+describe("reviewed structural changes", () => {
+  it("asks again when an approved cloud rename becomes a two-way conflict", async () => {
+    const { vault, cloud, engine } = await sharedNote("base");
+    await vault.rename(vault.getFileByPath("note.md")!, "local.md");
+    engine.recordRename("note.md", "local.md");
+    cloud.beforeRename = () => { cloud.beforeRename = undefined; cloud.rename("/Obsidian/note.md", "/Obsidian/remote.md"); };
+    let prompts = 0;
+    const success = await engine.synchronize(false, async tasks => {
+      if (++prompts === 1) return new Set(tasks.map(t => t.id));
+      return undefined;
+    });
+    expect(prompts).toBe(2);
+    expect(success).toBe(false);
+    expect(vault.paths()).toEqual(["local.md"]);
+    expect(cloud.paths()).toEqual(["remote.md"]);
+  });
+
+  it("leaves a remote edit at its original name in send-only mode", async () => {
+    const { vault, cloud, settings, engine } = await sharedNote("base");
+    settings.syncStrategy = "send-only";
+    await vault.rename(vault.getFileByPath("note.md")!, "renamed.md");
+    engine.recordRename("note.md", "renamed.md");
+    await cloud.putFile("/Obsidian/note.md", "remote edit");
+    await synchronize(engine);
+    expect(cloud.text("/Obsidian/note.md")).toBe("remote edit");
+    expect(cloud.calls).not.toContain("File.rename");
+    expect(vault.paths()).toEqual(["renamed.md"]);
+  });
+
+  it("does not restore a local deletion through a remote rename in receive-only mode", async () => {
+    const { vault, cloud, settings, engine } = await sharedNote("base");
+    settings.syncStrategy = "receive-only";
+    vault.delete("note.md");
+    cloud.rename("/Obsidian/note.md", "/Obsidian/renamed.md");
+    await synchronize(engine);
+    await synchronize(engine);
+    expect(vault.paths()).toEqual([]);
+    expect(cloud.paths()).toEqual(["renamed.md"]);
+  });
+
+  it("only removes empty folders and leaves a late writer in place", async () => {
+    const { vault, cloud, engine, db } = await harness();
+    cloud.mkdir("/Obsidian/folder"); cloud.mkdir("/Obsidian/folder/sub");
+    await cloud.putFile("/Obsidian/folder/sub/n.md", "base");
+    await synchronize(engine);
+    cloud.remove("/Obsidian/folder");
+    const remove = vault.adapter.rmdir;
+    const spy = vi.spyOn(vault.adapter, "rmdir").mockImplementation(async (path, recursive) => {
+      await remove(path, recursive);
+      if (path === "folder/sub") vault.putFile("folder/new.md", "late");
+    });
+    await synchronize(engine);
+    expect(spy.mock.calls).toEqual([["folder/sub", false]]);
+    expect(vault.text("folder/new.md")).toBe("late");
+    expect(db.getBase("folder")).toBeTruthy();
+  });
+});
+
+describe("version checks between review and commit", () => {
+  it.each([false, true])("does not overwrite a same-size edit with identical mtime (and same ctime %s)", async keepCtime => {
+    const { engine, vault, cloud, db } = await sharedNote("base");
+    await cloud.putFile("/Obsidian/note.md", "next");
+    let first = true;
+    await engine.synchronize(false, async tasks => {
+      if (first) {
+        first = false;
+        const old = await vault.adapter.stat("note.md");
+        vault.putFile("note.md", "mine");
+        const current = vault.entries.get("note.md")!;
+        if (current.kind === "file") {
+          current.mtime = old!.mtime;
+          if (keepCtime) current.ctime = old!.ctime;
+        }
+      }
+      return new Set(tasks.map(t => t.id));
+    });
+    expect(vault.paths().some(path => vault.text(path) === "mine")).toBe(true);
+    expect(vault.text("note.md")).toBe("next");
+    expect(db.listUnresolvedConflicts()).toHaveLength(1);
+  });
+
+  it.each(["newer", "replacement", "local-return", "frozen-version"] as const)(
+    "does not recycle the cloud path after %s", async change => {
+      const { vault, cloud, engine } = await sharedNote("base");
+      vault.delete("note.md");
+      let first = true;
+      await engine.synchronize(false, async tasks => {
+        if (first) {
+          first = false;
+          const version = cloud.version;
+          if (change === "local-return") vault.putFile("note.md", "mine");
+          else {
+            if (change === "replacement") cloud.remove("/Obsidian/note.md");
+            await cloud.putFile("/Obsidian/note.md", change === "replacement" ? "base" : "next");
+            if (change === "frozen-version") cloud.version = version;
+          }
+        }
+        return new Set(tasks.map(t => t.id));
+      });
+      expect(cloud.calls).not.toContain("File.syncRecycle");
+      expect(cloud.text("/Obsidian/note.md")).toBe(change === "local-return" || change === "replacement" ? "base" : "next");
+      if (change === "local-return") expect(vault.text("note.md")).toBe("mine");
+    });
+
+  it("checks the contents of a cloud folder even when its own version is stable", async () => {
+    const { vault, cloud, engine, db } = await harness();
+    cloud.mkdir("/Obsidian/folder");
+    await cloud.putFile("/Obsidian/folder/a.md", "a");
+    await synchronize(engine);
+    vault.delete("folder");
+    await engine.synchronize(false, async tasks => {
+      await cloud.putFile("/Obsidian/folder/new.md", "remote");
+      return new Set(tasks.map(t => t.id));
+    });
+    expect(cloud.calls).not.toContain("File.syncRecycle");
+    expect(cloud.text("/Obsidian/folder/new.md")).toBe("remote");
+    expect(db.getBase("folder/a.md")).toBeDefined();
+  });
+
+  it.each(["existing", "new"] as const)("does not upload to a changed %s cloud path", async state => {
+    const { vault, cloud, engine } = state === "existing" ? await sharedNote("base") : await harness();
+    vault.putFile("note.md", "mine");
+    let first = true;
+    await engine.synchronize(false, async tasks => {
+      if (first) { first = false; await cloud.putFile("/Obsidian/note.md", "next"); }
+      return new Set(tasks.map(t => t.id));
+    });
+    expect(cloud.text("/Obsidian/note.md")).toBe("next");
+    expect(vault.paths().some(path => vault.text(path) === "mine")).toBe(true);
+  });
+
+  it("does not remove a local file when a cloud deletion is undone in the preview", async () => {
+    const { vault, cloud, engine } = await sharedNote("base");
+    cloud.remove("/Obsidian/note.md");
+    let first = true;
+    await engine.synchronize(false, async tasks => {
+      if (first) { first = false; await cloud.putFile("/Obsidian/note.md", "base"); }
+      return new Set(tasks.map(t => t.id));
+    });
+    expect(vault.text("note.md")).toBe("base");
+    expect(cloud.text("/Obsidian/note.md")).toBe("base");
+  });
+});
+
+describe("preview cancellation and binding changes", () => {
+  it("leaves folder and child baselines intact when a recycle is cancelled", async () => {
+    const { vault, cloud, engine, db } = await harness();
+    cloud.mkdir("/Obsidian/dir");
+    await cloud.putFile("/Obsidian/dir/n.md", "base");
+    await synchronize(engine);
+    const old = db.getBases();
+    vault.delete("dir");
+    expect(await engine.synchronize(false, async () => undefined)).toBe(false);
+    expect(db.getBases()).toEqual(old);
+    expect(cloud.text("/Obsidian/dir/n.md")).toBe("base");
+    let retry: string[] = [];
+    await engine.synchronize(false, async tasks => {
+      retry = tasks.map(t => t.kind + ":" + t.path);
+      return new Set(tasks.map(t => t.id));
+    });
+    expect(retry).toEqual(["recycle:dir"]);
+    expect(cloud.paths()).toEqual([]);
+    expect(vault.paths()).toEqual([]);
+  });
+
+  it("does not advance identical, dropped or text baselines before accepting the plan", async () => {
+    const { vault, cloud, engine, db } = await sharedNote("base");
+    const old = db.getBases();
+    vault.delete("note.md"); cloud.remove("/Obsidian/note.md");
+    vault.putFile("common.md", "shared"); await cloud.putFile("/Obsidian/common.md", "shared");
+    vault.putFile("other.md", "local");
+    await engine.synchronize(false, async () => undefined);
+    expect(db.getBases()).toEqual(old);
+    expect(db.getBaseContent("note.md", old.get("note.md")!.hash!)).toBeDefined();
+    await synchronize(engine);
+    expect(db.getBase("note.md")).toBeUndefined();
+    expect(db.getBase("common.md")).toBeDefined();
+  });
+
+  it("requires a new initial preview after resetting a previously confirmed binding", async () => {
+    const { vault, engine, db, settings } = await sharedNote("base");
+    expect(engine.needsInitialConfirmation()).toBe(false);
+    db.resetSyncState();
+    settings.syncStrategy = "receive-only-restore-local";
+    vault.putFile("extra.md", "keep");
+    expect(engine.needsInitialConfirmation()).toBe(true);
+    await expect(engine.synchronize()).rejects.toThrow("首次同步需要用户确认");
+    expect(vault.text("extra.md")).toBe("keep");
+  });
+});
+
+describe("stale task retry budget", () => {
+  it("finishes the other files when eight different targets change during successive previews", async () => {
+    const { engine, cloud, vault, db, statuses } = await harness();
+    const paths = Array.from({ length: 50 }, (_, i) => String(i).padStart(2, "0") + ".md");
+    for (const path of paths) {
+      vault.putFile(path, "base");
+      await cloud.putFile("/Obsidian/" + path, "base");
+    }
+    await synchronize(engine);
+    for (const path of paths) await cloud.putFile("/Obsidian/" + path, "next");
+    const changed: string[] = [];
+    const ok = await engine.synchronize(false, async tasks => {
+      const next = tasks.find(t => t.kind === "download" && !changed.includes(t.path));
+      if (next && changed.length < 8) {
+        changed.push(next.path);
+        vault.putFile(next.path, "mine" + changed.length);
+      }
+      return new Set(tasks.map(t => t.id));
+    });
+    expect(ok).toBe(true);
+    expect(changed).toHaveLength(8);
+    for (const path of paths.filter(path => !changed.includes(path))) expect(vault.text(path)).toBe("next");
+    for (let i = 1; i <= changed.length; i++) expect(vault.paths().some(p => vault.text(p) === "mine" + i)).toBe(true);
+    expect(db.listFailedTasks()).toEqual([]);
+    expect(statuses.at(-1)?.skippedFiles?.map(f => f.path)).toContain(changed.at(-1));
+    expect(statuses.at(-1)?.message).toContain("跳过");
+    expect(statuses.at(-1)?.completed).toBeGreaterThanOrEqual(42);
+  });
+});
+
+describe("mobile no-change scans", () => {
+  it("does not read 400 unchanged attachments, rewrite their bases, or export another full database", async () => {
+    const vault = new MemoryVault();
+    const cloud = new MemoryCloud();
+    const storage = new MemoryVault();
+    storage.mkdir("plugin");
+    const persistence = await DatabasePersistence.open(storage.adapter as never, "plugin");
+    const db = persistence.database;
+    const engine = new SyncEngine(vault as never, db, cloud.api as never, cloud.uploader as never,
+      cloud.downloader as never, () => ({ ...DEFAULT_SETTINGS, remoteRoot: "/Obsidian/" }), "42:vault",
+      () => {}, mode => persistence.save(mode), undefined, async () => cloud.quota);
+    const contents = "x".repeat(32 * 1024);
+    for (let i = 0; i < 400; i++) {
+      vault.putFile(i + ".png", contents);
+      await cloud.putFile("/Obsidian/" + i + ".png", contents);
+    }
+    await synchronize(engine);
+    expect(db.getBases().size).toBe(400);
+    const read = vi.spyOn(vault.adapter, "readBinary");
+    const base = vi.spyOn(db, "putBase");
+    const write = vi.spyOn(storage.adapter, "writeBinary");
+    const full = vi.spyOn(db, "export");
+    for (let i = 0; i < 2; i++) {
+      await synchronize(engine);
+      await persistence.save();
+      expect(read).not.toHaveBeenCalled();
+      expect(base).not.toHaveBeenCalled();
+      expect(full).not.toHaveBeenCalled();
+      expect(write).toHaveBeenCalledOnce();
+      const [path, bytes] = write.mock.calls[0]!;
+      expect(path).toMatch(/sync\.sqlite\.progress\.tmp$/);
+      expect(bytes.byteLength).toBeLessThan(2048);
+      expect(db.getDiagnostics()).toMatchObject({ reusedFiles: 400, localBytes: 0 });
+      write.mockClear();
+    }
+    const lastSuccess = db.getLastSuccessfulSync();
+    await persistence.close();
+    const restored = await DatabasePersistence.open(storage.adapter as never, "plugin");
+    expect(restored.database.getLastSuccessfulSync()).toBe(lastSuccess);
+    expect(restored.database.getDiagnostics()).toMatchObject({ reusedFiles: 400 });
+    expect(restored.database.getBases().size).toBe(400);
+    await restored.close();
+  });
+
+  it("re-reads an event with identical metadata, and all files on an explicit repair", async () => {
+    const { vault, cloud, engine } = await sharedNote("base", "event.png");
+    const entry = vault.entries.get("event.png")!;
+    if (entry.kind === "file") entry.data = encoder.encode("edit");
+    engine.invalidateLocal("event.png");
+    await synchronize(engine);
+    expect(cloud.text("/Obsidian/event.png")).toBe("edit");
+    const read = vi.spyOn(vault.adapter, "readBinary");
+    await synchronize(engine);
+    expect(read).not.toHaveBeenCalled();
+    await engine.synchronize(true);
+    expect(read).toHaveBeenCalledWith("event.png");
+  });
+});
+
+describe("conflict transfer and actual object types", () => {
+  it("fetches a same-line conflict only once, keeping the local copy and remote version", async () => {
+    const { vault, cloud, db, engine } = await sharedNote("base");
+    vault.putFile("note.md", "local");
+    await cloud.putFile("/Obsidian/note.md", "cloud");
+    const download = vi.spyOn(cloud.downloader, "download");
+    await synchronize(engine);
+    expect(download).toHaveBeenCalledTimes(1);
+    expect(vault.text("note.md")).toBe("cloud");
+    expect(vault.text(db.listUnresolvedConflicts()[0]!.conflictPath)).toBe("local");
+  });
+
+  it("can prefer the server with zero capacity and no upload", async () => {
+    const { vault, cloud, settings, engine } = await sharedNote("base");
+    vault.putFile("note.md", "local");
+    await cloud.putFile("/Obsidian/note.md", "cloud");
+    cloud.quota.availableBytes = 0;
+    settings.conflictStrategy = "remote-wins";
+    const upload = vi.spyOn(cloud.uploader, "upload");
+    await synchronize(engine);
+    expect(upload).not.toHaveBeenCalled();
+    expect(vault.text("note.md")).toBe("cloud");
+  });
+
+  it.each(["receive-only-restore-local", "send-only-overwrite-remote"] as const)(
+    "changes local file versus remote folder into the authoritative type for %s", async mode => {
+      const { vault, cloud, engine, settings, db } = await harness();
+      settings.syncStrategy = mode;
+      vault.putFile("obj", "file");
+      cloud.mkdir("/Obsidian/obj"); await cloud.putFile("/Obsidian/obj/child", "cloud");
+      await synchronize(engine);
+      await synchronize(engine);
+      const folder = mode === "receive-only-restore-local";
+      expect(vault.paths()).toEqual(folder ? ["obj", "obj/child"] : ["obj"]);
+      expect(cloud.paths()).toEqual(vault.paths());
+      expect(cloud.entries.get("/Obsidian/obj")?.isDir).toBe(folder);
+      expect(db.getBase("obj")?.kind).toBe(folder ? "directory" : "file");
+      expect(vault.text(folder ? "obj/child" : "obj")).toBe(folder ? "cloud" : "file");
+      expect(cloud.text(folder ? "/Obsidian/obj/child" : "/Obsidian/obj")).toBe(folder ? "cloud" : "file");
+    });
+
+  it.each(["receive-only-restore-local", "send-only-overwrite-remote"] as const)(
+    "changes local folder versus remote file into the authoritative type for %s", async mode => {
+      const { vault, cloud, engine, settings, db } = await harness();
+      settings.syncStrategy = mode;
+      vault.mkdir("obj"); vault.putFile("obj/child", "local");
+      await cloud.putFile("/Obsidian/obj", "file");
+      await synchronize(engine);
+      await synchronize(engine);
+      const folder = mode === "send-only-overwrite-remote";
+      expect(vault.paths()).toEqual(folder ? ["obj", "obj/child"] : ["obj"]);
+      expect(cloud.paths()).toEqual(vault.paths());
+      expect(cloud.entries.get("/Obsidian/obj")?.isDir).toBe(folder);
+      expect(db.getBase("obj")?.kind).toBe(folder ? "directory" : "file");
+      expect(vault.text(folder ? "obj/child" : "obj")).toBe(folder ? "local" : "file");
+      expect(cloud.text(folder ? "/Obsidian/obj/child" : "/Obsidian/obj")).toBe(folder ? "local" : "file");
+    });
+
+  it.each(["download", "write", "edit"] as const)("keeps the original folder until a replacement file is safe (%s)", async failure => {
+    const { vault, cloud, engine, settings, db } = await harness();
+    settings.syncStrategy = "receive-only-restore-local";
+    vault.mkdir("obj"); vault.putFile("obj/child", "local");
+    await cloud.putFile("/Obsidian/obj", "cloud");
+    if (failure === "download") vi.spyOn(cloud.downloader, "download").mockRejectedValue(new Error("network"));
+    if (failure === "write") vault.failAtomicReplacement = true;
+    if (failure === "edit") {
+      const download = cloud.downloader.download;
+      cloud.downloader.download = async input => { vault.putFile("obj/new", "added"); return download(input); };
+      await synchronize(engine);
+      expect(vault.text("obj/new")).toBe("added");
+    } else await expect(synchronize(engine)).rejects.toThrow();
+    expect(vault.text("obj/child")).toBe("local");
+    expect(db.getBase("obj")).toBeUndefined();
+    expect(vault.paths().some(name => name.includes(".yunpan-sync-"))).toBe(false);
+  });
+});
+
+describe("single task retry scope", () => {
+  it("retains unrelated failures and transfer tickets and does not start new transfers", async () => {
+    const { db, engine, cloud, vault } = await harness();
+    db.confirmBinding("42:vault");
+    for (const id of ["one", "two"]) {
+      vault.putFile(id, id);
+      db.enqueue({ id, kind: "upload", path: id, payload: {} });
+      db.failTask(id, "network");
+    }
+    vault.putFile("unrelated", "new file");
+    db.saveTransferSession("two", { tid: "two", ticket: "t", endpoint: "url", fileHash: "h" });
+    expect(engine.retryTask("one")).toBe(true);
+    expect(await engine.synchronize(false, async tasks => {
+      expect(tasks.map(t => t.path)).toEqual(["one"]);
+      return new Set(tasks.map(t => t.id));
+    }, undefined, { syncStrategy: "two-way", conflictStrategy: "clean-merge", retryTaskId: "one" })).toBe(true);
+    expect(cloud.paths()).toEqual(["one"]);
+    expect(db.listFailedTasks().map(t => t.id)).toEqual(["two"]);
+    expect(db.getTransferSession("two")?.tid).toBe("two");
+    expect(db.listPendingTasks().map(t => t.id)).toEqual(["two"]);
+  });
+});
+
+describe("final sync summaries", () => {
+  it("separates a file one byte above the size ceiling from failures or an unrestricted no-op", async () => {
+    const { engine, settings, statuses, vault, cloud } = await harness();
+    settings.maxFileSizeMB = 1;
+    vault.putFile("image.png", "x".repeat(FILE_SIZE_MB + 1));
+    await synchronize(engine);
+    expect(statuses.at(-1)).toMatchObject({
+      phase: "idle", completed: 0, failed: 0, message: "参与同步的文件已是最新，按规则排除 1 项",
+      skippedFiles: [{ path: "image.png", excludedByRule: true, size: FILE_SIZE_MB + 1 }],
+    });
+    expect(cloud.paths()).toEqual([]);
+  });
+
+  it("reports actual changes after a directory and six files have been removed", async () => {
+    const { engine, statuses, vault, cloud } = await harness();
+    cloud.mkdir("/Obsidian/dir");
+    for (let i = 0; i < 6; i++) await cloud.putFile("/Obsidian/dir/" + i, "text");
+    await synchronize(engine);
+    expect(vault.paths()).toHaveLength(7);
+    cloud.remove("/Obsidian/dir");
+    await synchronize(engine);
+    expect(vault.paths()).toEqual([]);
+    expect(statuses.at(-1)).toMatchObject({
+      message: "同步完成", phase: "idle", completed: 7, operationCompleted: 7, operationTotal: 7, skippedFiles: [],
+    });
+    await synchronize(engine);
+    expect(statuses.at(-1)).toMatchObject({ message: "已是最新", completed: 0 });
+  });
+
+  it("shows unchecked paths alongside distinct rule exclusions and deduplicates local and remote entries", async () => {
+    const { engine, statuses, vault, settings, cloud } = await harness();
+    settings.maxFileSizeMB = 3 / FILE_SIZE_MB;
+    vault.putFile("image.png", "1234");
+    await cloud.putFile("/Obsidian/image.png", "1234");
+    vault.putFile("left", "1");
+    vault.putFile("right", "2");
+    await engine.synchronize(false, async tasks => new Set(tasks.filter(t => t.path === "left").map(t => t.id)));
+    expect(statuses.at(-1)).toMatchObject({
+      message: "同步完成，按规则排除 1 项，已跳过 1 个文件", completed: 1, operationTotal: 1,
+      skippedFiles: [{ path: "image.png", excludedByRule: true, source: "remote" }, { path: "right", reason: expect.stringContaining("未勾选") }],
+    });
+  });
+});
+
+describe("conditional writes and retry boundaries", () => {
+  it("charges the growth of a clean merge, including a zero-growth overwrite with a full cloud", async () => {
+    const { vault, cloud, engine, db } = await sharedNote();
+    vault.putFile("note.md", "A\nb\nc\n");
+    await cloud.putFile("/Obsidian/note.md", "a\nb\nC\n");
+    cloud.quota.availableBytes = 0;
+    const download = vi.spyOn(cloud.downloader, "download");
+    await synchronize(engine);
+    expect(download).toHaveBeenCalledOnce();
+    expect(vault.text("note.md")).toBe("A\nb\nC\n");
+    expect(cloud.text("/Obsidian/note.md")).toBe("A\nb\nC\n");
+    expect(db.listUnresolvedConflicts()).toHaveLength(0);
+  });
+
+  it("checks the growth of conflict markers before changing local text or uploading", async () => {
+    const { vault, cloud, engine, settings } = await sharedNote("base");
+    settings.conflictStrategy = "merge-with-markers";
+    vault.putFile("note.md", "local");
+    await cloud.putFile("/Obsidian/note.md", "cloud");
+    cloud.quota.availableBytes = 5;
+    const upload = vi.spyOn(cloud.uploader, "upload");
+    await expect(synchronize(engine)).rejects.toMatchObject({ kind: "capacity" });
+    expect(upload).not.toHaveBeenCalled();
+    expect(vault.text("note.md")).toBe("local");
+    expect(cloud.text("/Obsidian/note.md")).toBe("cloud");
+    cloud.quota.availableBytes = 200;
+    await synchronize(engine);
+    expect(cloud.text("/Obsidian/note.md")).toContain("<<<<<<< LOCAL");
+  });
+
+  it("retains a failed upload when retrying an unrelated download in receive-only mode", async () => {
+    const { db, engine, cloud, vault } = await harness();
+    db.confirmBinding("42:vault");
+    const nid = await cloud.putFile("/Obsidian/download", "cloud");
+    vault.putFile("upload", "local");
+    db.enqueue({ id: "one", kind: "download", path: "download", nid, payload: {} });
+    db.enqueue({ id: "two", kind: "upload", path: "upload", payload: {} });
+    db.saveTransferSession("two", { tid: "two", ticket: "t", endpoint: "url", fileHash: "h" });
+    for (const id of ["one", "two"]) db.failTask(id, "network");
+    expect(engine.retryTask("one")).toBe(true);
+    await engine.synchronize(false, async tasks => new Set(tasks.map(t => t.id)), undefined,
+      { syncStrategy: "receive-only", conflictStrategy: "clean-merge", retryTaskId: "one" });
+    expect(vault.text("download")).toBe("cloud");
+    expect(db.listFailedTasks().map(t => t.id)).toEqual(["two"]);
+    expect(db.getTransferSession("two")?.tid).toBe("two");
+  });
+
+  it("does not publish over a new cloud file appearing while a small upload is in progress", async () => {
+    const { engine, cloud, vault, statuses } = await harness();
+    vault.putFile("upload", "local");
+    const upload = cloud.uploader.upload;
+    cloud.uploader.upload = async input => {
+      await cloud.putFile(input.path, "other device");
+      return upload(input);
+    };
+    await synchronize(engine);
+    expect(vault.text("upload")).toBe("local");
+    expect(cloud.text("/Obsidian/upload")).toBe("other device");
+    expect(statuses.at(-1)?.skippedFiles).toMatchObject([{ path: "upload" }]);
+  });
+});
+
+describe("two independent vaults sharing a cloud directory", () => {
+  it.each(["two-way", "send-only", "receive-only", "send-only-overwrite-remote", "receive-only-restore-local"] as const)(
+    "respects %s across an independent writer, two reads and a database reopen", async mode => {
+      const a = await harness();
+      const { vault, db, settings } = await harness();
+      const { cloud } = a;
+      const open = (database: SyncDatabase) => new SyncEngine(vault as never, database, cloud.api as never,
+        cloud.uploader as never, cloud.downloader as never, () => settings, "42:second", () => {},
+        undefined, undefined, async () => cloud.quota);
+      const second = open(db);
+      a.vault.putFile("note.md", "a\nb\nc\n");
+      await synchronize(a.engine);
+      await synchronize(second);
+      expect(vault.text("note.md")).toBe("a\nb\nc\n");
+      vault.putFile("note.md", "A\nb\nc\n");
+      a.vault.putFile("note.md", "a\nb\nC\n");
+      await synchronize(a.engine);
+      settings.syncStrategy = mode;
+      const merged = mode === "two-way";
+      const expectedLocal = merged ? "A\nb\nC\n" : mode === "receive-only-restore-local" ? "a\nb\nC\n" : "A\nb\nc\n";
+      const expectedRemote = merged ? "A\nb\nC\n" : mode === "send-only-overwrite-remote" ? "A\nb\nc\n" : "a\nb\nC\n";
+      const check = () => {
+        expect(vault.text("note.md")).toBe(expectedLocal);
+        expect(cloud.text("/Obsidian/note.md")).toBe(expectedRemote);
+        expect(vault.paths()).toEqual(["note.md"]);
+        expect(cloud.paths()).toEqual(["note.md"]);
+      };
+      await synchronize(second);
+      check();
+      await second.synchronize();
+      check();
+      const SQL = await initSqlJs({ locateFile: () => "node_modules/sql.js/dist/sql-wasm.wasm" });
+      const restored = new SyncDatabase(new SQL.Database(db.export()));
+      db.close();
+      const restart = open(restored);
+      expect(restart.needsInitialConfirmation()).toBe(false);
+      await restart.synchronize();
+      check();
+      await synchronize(a.engine);
+      expect(a.vault.text("note.md")).toBe(expectedRemote);
+      check();
+      restored.close();
+      a.db.close();
+    });
+
+  it("does not execute a dismissed destructive preview from an automatic trigger", async () => {
+    const { engine, vault, cloud, db } = await sharedNote("base");
+    cloud.remove("/Obsidian/note.md");
+    expect(await engine.synchronize(false, async () => undefined)).toBe(false);
+    expect(db.getBase("note.md")).toBeDefined();
+    await engine.synchronize();
+    expect(vault.text("note.md")).toBe("base");
+    await synchronize(engine);
+    expect(vault.text("note.md")).toBeUndefined();
+    expect(db.pendingReview()).toEqual([]);
+  });
+
+  it("retires an obsolete hold after a full manual comparison shows matching contents", async () => {
+    const { engine, vault, cloud, db } = await sharedNote("base");
+    await cloud.putFile("/Obsidian/note.md", "remote");
+    vault.putFile("other.md", "other");
+    await engine.synchronize(false, async tasks => new Set(tasks.filter(t => t.path === "other.md").map(t => t.id)));
+    expect(db.pendingReview()).toEqual(["note.md"]);
+    vault.putFile("note.md", "remote");
+    await synchronize(engine);
+    expect(db.pendingReview()).toEqual([]);
+    await cloud.putFile("/Obsidian/note.md", "updated");
+    await engine.synchronize();
+    expect(vault.text("note.md")).toBe("updated");
   });
 });

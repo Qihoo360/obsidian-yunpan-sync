@@ -98,7 +98,10 @@ export function assertSyncQuota(quota: SyncQuota, tasks: readonly SyncTask[], no
   if (quota.expiresAt !== undefined && Number.isFinite(quota.expiresAt) && quota.expiresAt > 0 && quota.expiresAt <= now) {
     throw new SyncPreflightError("membership", "您的会员套餐已过期，暂时无法同步。请前往官网续费后重试。");
   }
-  const upload = pendingUploadBytes(tasks, now);
+  assertUploadCapacity(quota, pendingUploadBytes(tasks, now));
+}
+
+function assertUploadCapacity(quota: SyncQuota, upload: { bytes: number; reliable: boolean }): void {
   // The task queue can contain a short-lived stale snapshot while Obsidian
   // is refreshing its cache. The engine re-reads live file sizes before this
   // check. If an old task still has an unknown size, do not turn that
@@ -107,9 +110,32 @@ export function assertSyncQuota(quota: SyncQuota, tasks: readonly SyncTask[], no
   if (!upload.reliable) return;
   const remaining = availableQuotaBytes(quota);
   if (remaining === undefined) return;
-  if (remaining !== undefined && upload.bytes > remaining) {
+  if (upload.bytes > remaining) {
     throw new SyncPreflightError("capacity",
       `套餐容量不足，剩余 ${formatBytes(remaining)}，本次同步预计新增占用 ${formatBytes(upload.bytes)}。请前往官网扩容后重试。`,
       remaining, upload.bytes);
   }
+}
+
+/** Charge known uploads before execution. A conditional merge can replace a
+ * file or create a full copy. Reserve its measured growth once, after resolving
+ * the text but before either local content or its cloud version is modified. */
+export function preflightUploads(quota: SyncQuota, tasks: readonly SyncTask[], now = Date.now()):
+  ((id: string, growth: number) => void) | undefined {
+  const parents = new Set(tasks.filter(task => task.kind === "download" &&
+    (task.payload as { mayMerge?: boolean }).mayMerge).map(task => task.id));
+  const fixed = parents.size ? tasks.filter(task => {
+    const change = task.payload as { mergeTarget?: string; derivedFrom?: string };
+    return !(task.kind === "upload" && change.mergeTarget && change.derivedFrom && parents.has(change.derivedFrom));
+  }) : tasks;
+  assertSyncQuota(quota, fixed, now);
+  if (fixed.length === tasks.length || availableQuotaBytes(quota) === undefined) return;
+  const estimate = pendingUploadBytes(fixed, now);
+  const reserved = new Map<string, number>();
+  return (id, growth) => {
+    const bytes = estimate.bytes + growth - (reserved.get(id) ?? 0);
+    assertUploadCapacity(quota, { bytes, reliable: estimate.reliable });
+    estimate.bytes = bytes;
+    reserved.set(id, growth);
+  };
 }

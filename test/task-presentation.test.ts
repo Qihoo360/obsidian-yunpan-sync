@@ -22,6 +22,6 @@ describe("failed task presentation", () => {
       id: kind, kind, path: kind, payload: {}, state: "failed", attempt: 1, nextRunAt: 0,
     }).action);
 
-    expect(labels).toEqual(["上传", "下载", "新建目录", "删除", "重命名", "移动", "重命名"]);
+    expect(labels).toEqual(["上传", "下载", "新建目录", "删除云端文件", "云端改名", "云端移动", "本地改名或移动"]);
   });
 });

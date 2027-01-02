@@ -29,6 +29,8 @@ export interface SyncDecision {
   action: SyncAction;
   reason: string;
   resolution?: SyncResolution;
+  /** The destination has independent changes. Neither side is a shared baseline. */
+  preserve?: boolean;
 }
 
 export function snapshotsEqual(left: SyncSnapshot | undefined, right: SyncSnapshot | undefined): boolean {
@@ -95,38 +97,20 @@ export function planThreeWay(base: SyncSnapshot | undefined, local: SyncSnapshot
       : { action: "download", reason: "Remote tree restores local state" };
   }
 
-  // Strict one-way modes ignore changes that originate only on the other side.
-  if (syncStrategy === "send-only") {
-    if (!base) return local && !remote ? { action: "upload", reason: "Local item is new" }
-      : local && remote ? (snapshotsEqual(local, remote) ? { action: "none", reason: "Both sides contain the same item" }
-        : conflict(conflictStrategy, "Both sides independently created the path"))
-      : { action: "none", reason: "Remote-only item is ignored by send-only mode" };
-    if (!local && !remote) return { action: "drop-base", reason: "Both sides deleted the item" };
-    if (!local && remote) return snapshotsEqual(base, remote)
-      ? { action: "delete-remote", reason: "Local deletion is sent to remote" }
-      : conflict(conflictStrategy, "Local deletion conflicts with a remote modification");
-    if (local && !remote) return { action: "upload", reason: "Local state recreates the remote item" };
-    if (local && remote && local.kind !== remote.kind) return conflict(conflictStrategy, "Local and remote object types differ");
-    const localChanged = !snapshotsEqual(base, local);
-    const remoteChanged = !snapshotsEqual(base, remote);
-    if (localChanged && !remoteChanged) return { action: "upload", reason: "Only local changed" };
-    if (localChanged && remoteChanged && !snapshotsEqual(local, remote)) return conflict(conflictStrategy, "Both sides changed");
-    return { action: "none", reason: "Remote-only change is ignored by send-only mode" };
+  const sending = syncStrategy === "send-only";
+  const source = sending ? local : remote;
+  const destination = sending ? remote : local;
+  const transfer = sending ? "upload" : "download";
+  if (!source && !destination) return { action: "drop-base", reason: "Both sides deleted the item" };
+  if (source && destination && snapshotsEqual(source, destination)) {
+    return { action: "none", reason: "Both sides contain the same item" };
   }
-
-  if (!base) return remote && !local ? { action: "download", reason: "Remote item is new" }
-    : local && remote ? (snapshotsEqual(local, remote) ? { action: "none", reason: "Both sides contain the same item" }
-      : conflict(conflictStrategy, "Both sides independently created the path"))
-    : { action: "none", reason: "Local-only item is ignored by receive-only mode" };
-  if (!local && !remote) return { action: "drop-base", reason: "Both sides deleted the item" };
-  if (!local && remote) return { action: "download", reason: "Remote state recreates the local item" };
-  if (local && !remote) return snapshotsEqual(base, local)
-    ? { action: "delete-local", reason: "Remote deletion is received locally" }
-    : conflict(conflictStrategy, "Remote deletion conflicts with a local modification");
-  if (local && remote && local.kind !== remote.kind) return conflict(conflictStrategy, "Local and remote object types differ");
-  const localChanged = !snapshotsEqual(base, local);
-  const remoteChanged = !snapshotsEqual(base, remote);
-  if (remoteChanged && !localChanged) return { action: "download", reason: "Only remote changed" };
-  if (localChanged && remoteChanged && !snapshotsEqual(local, remote)) return conflict(conflictStrategy, "Both sides changed");
-  return { action: "none", reason: "Local-only change is ignored by receive-only mode" };
+  // A one-way mode may replace only an unchanged destination. A deleted
+  // destination is a user change too, even if the source was updated later.
+  if (!base ? !destination : destination && snapshotsEqual(base, destination)) {
+    return source ? { action: transfer, reason: "Only the source changed" }
+      : { action: sending ? "delete-remote" : "delete-local", reason: "Only the source was deleted" };
+  }
+  return { action: "none", preserve: true,
+    reason: sending ? "仅发送，已保留云端独立变更" : "仅接收，已保留本地独立变更" };
 }

@@ -36,6 +36,7 @@ export interface SyncDiagnostics {
   matchedNodes: number;
   localFiles: number;
   localBytes: number;
+  reusedFiles?: number;
   longestBatchMs: number;
 }
 

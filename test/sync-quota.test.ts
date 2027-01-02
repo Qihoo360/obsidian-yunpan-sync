@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { assertSyncQuota, availableQuotaBytes, pendingUploadBytes, SyncPreflightError } from "../src/sync/quota.js";
+import { assertSyncQuota, availableQuotaBytes, pendingUploadBytes, preflightUploads, SyncPreflightError } from "../src/sync/quota.js";
 import type { SyncTask } from "../src/storage/database.js";
 
 const task = (kind: SyncTask["kind"], path: string, localSize: number, remoteSize = 0, extra: Record<string, unknown> = {}): SyncTask => ({
@@ -13,6 +13,21 @@ const task = (kind: SyncTask["kind"], path: string, localSize: number, remoteSiz
 });
 
 describe("sync quota preflight", () => {
+  it("reserves fixed upload bytes plus each conditional merge once, even across retries", () => {
+    const a = task("download", "A", 100, 120, { mayMerge: true, conflictPlanned: true, conflict: true });
+    const b = task("download", "B", 100, 120, { mayMerge: true, conflictPlanned: true, conflict: true });
+    const tasks = [task("upload", "new", 10), a, b,
+      task("upload", "A copy", 100, 0, { derivedFrom: a.id, mergeTarget: "A" }),
+      task("upload", "B copy", 100, 0, { derivedFrom: b.id, mergeTarget: "B" })];
+    expect(() => preflightUploads({ isVip: true, availableBytes: 9 }, tasks)).toThrowError(SyncPreflightError);
+    const reserve = preflightUploads({ isVip: true, availableBytes: 16 }, tasks)!;
+    reserve("one", 4);
+    reserve("one", 4);
+    expect(() => reserve("two", 3)).toThrowError(SyncPreflightError);
+    reserve("two", 2);
+    expect(() => reserve("one", 5)).toThrowError(SyncPreflightError);
+  });
+
   it("counts new files and only growth for overwrites", () => {
     expect(pendingUploadBytes([
       task("upload", "new.md", 100),

@@ -775,3 +775,51 @@ describe("transfer restart with real checkpoints", () => {
     await final.close();
   });
 });
+
+describe("mobile scan summary journal", () => {
+  const summary = { at: 200, diagnostics: { startedAt: 190, durationMs: 10, localBytes: 0, stages: { compare: 2 } } };
+  it.each(["truncated", "altered", "different snapshot", "mixed"])("keeps the main snapshot safe for a %s summary", async condition => {
+    const adapter = new MemoryAdapter();
+    const p = await DatabasePersistence.open(adapter as never, dir);
+    p.database.setLastSuccessfulSync(100);
+    await p.save();
+    p.database.recordScanSummary(summary);
+    await p.save();
+    const journal = adapter.files.get(progress)!.slice();
+    expect(journal.length).toBeLessThan(1024);
+    if (condition === "truncated") adapter.files.set(progress, journal.slice(0, 45));
+    if (condition === "altered") {
+      const decoded = JSON.parse(new TextDecoder().decode(journal));
+      decoded.summary.at = 123456;
+      adapter.files.set(progress, new TextEncoder().encode(JSON.stringify(decoded)));
+    }
+    if (condition === "different snapshot" || condition === "mixed") {
+      p.database.recordScanSummary({ ...summary, at: 300 });
+      p.database.putBase("file", { kind: "file", size: 4, mtime: 5, hash: "abcd" });
+      await p.save();
+      expect(adapter.files.has(progress)).toBe(false);
+      if (condition === "different snapshot") adapter.files.set(progress, journal);
+    }
+    await p.close(false);
+    const restored = await DatabasePersistence.open(adapter as never, dir);
+    const newer = ["different snapshot", "mixed"].includes(condition);
+    expect(restored.database.getLastSuccessfulSync()).toBe(newer ? 300 : 100);
+    expect(Boolean(restored.database.getBase("file"))).toBe(newer);
+    await restored.close();
+  });
+
+  it("recovers the previous completed scan if a summary replacement is interrupted", async () => {
+    const adapter = new MemoryAdapter();
+    const p = await DatabasePersistence.open(adapter as never, dir);
+    p.database.setLastSuccessfulSync(100);
+    await p.save();
+    p.database.recordScanSummary(summary);
+    await p.save();
+    await p.close(false);
+    await adapter.rename(progress, progress + ".backup");
+    adapter.files.set(progress + ".tmp", new Uint8Array(5));
+    const restored = await DatabasePersistence.open(adapter as never, dir);
+    expect(restored.database.getLastSuccessfulSync()).toBe(200);
+    await restored.close();
+  });
+});

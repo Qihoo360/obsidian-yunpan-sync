@@ -27,15 +27,6 @@ function unwrapDownloadInfo(response: DownloadInfo): DownloadInfo {
   return value;
 }
 
-function concat(chunks: Uint8Array[], size: number): Uint8Array {
-  if (chunks.length === 1 && chunks[0]!.length === size) return chunks[0]!;
-  const result = new Uint8Array(size);
-  let offset = 0;
-  for (const chunk of chunks) { result.set(chunk, offset); offset += chunk.length; }
-  if (offset !== size) throw new Error("Downloaded size does not match metadata");
-  return result;
-}
-
 export class DownloadMachine {
   constructor(private readonly api: Api, private readonly makeStore: (url: string, signal?: AbortSignal) => StoreClientLike,
     private readonly ownerQid: () => string = () => "0") {}
@@ -62,7 +53,9 @@ export class DownloadMachine {
     input.validateSize?.(size);
     if (!Number.isSafeInteger(size) || size < 0) throw new Error("Invalid download size");
     input.onMetadata?.({ hash: info.fhash, size });
-    const chunks: Uint8Array[] = [];
+    // Keep only one assembled file on mobile, even for thousands of blocks.
+    // A single block can be returned directly without copying it.
+    let output: Uint8Array | undefined;
     const hash = new CloudHashAccumulator();
     const work = new WorkScheduler(input.check);
     let completedBytes = 0;
@@ -70,7 +63,12 @@ export class DownloadMachine {
       input.check?.();
       if (completedBytes + chunk.length > size) throw new Error("Downloaded size does not match metadata");
       await hash.update(chunk);
-      if (sink) await sink.write(chunk); else chunks.push(chunk);
+      if (sink) await sink.write(chunk);
+      else if (completedBytes === 0 && chunk.length === size) output = chunk;
+      else {
+        output ??= new Uint8Array(size);
+        output.set(chunk, completedBytes);
+      }
       completedBytes += chunk.length;
       input.onProgress?.(completedBytes, size);
       await work.step();
@@ -118,6 +116,6 @@ export class DownloadMachine {
     }
     input.check?.();
     if (size === 0) input.onProgress?.(0, 0);
-    return sink ? undefined : concat(chunks, size);
+    return sink ? undefined : output ?? new Uint8Array(0);
   }
 }

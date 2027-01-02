@@ -1,3 +1,4 @@
+import { TaskOrder } from "./task-order.js";
 import type { BindParams, Database, Statement } from "sql.js";
 import type { SyncSnapshot } from "../domain/planner.js";
 import { normalizeVaultPath } from "../domain/paths.js";
@@ -9,6 +10,7 @@ export const BLOCK_BATCH_SIZE = 8;
 export type TransferBlock =
   | { kind: "upload"; taskId: string; index: number }
   | { kind: "download"; taskId: string; index: number; hash: string; size: number };
+export interface ScanSummary { at: number; diagnostics: unknown }
 export interface DatabaseRevision { epoch: string; changes: number }
 export type Checkpoint = (mode?: "block") => Promise<void>;
 
@@ -83,9 +85,12 @@ function rowObject<T>(db: Database, sql: string, params: BindParams): T | undefi
 
 export class SyncDatabase {
   private exports = 0;
+  private scanChanges = 0;
   private blocks: TransferBlock[] = [];
   readonly initialRevision: DatabaseRevision;
   private transactionDepth = 0;
+  private taskOrder?: TaskOrder;
+  private completedSinceTrim = 0;
   private enqueueLookup?: Statement;
   private enqueueInsert?: Statement;
   
@@ -104,13 +109,28 @@ export class SyncDatabase {
     return { epoch: `${this.exports}/${schema}/${version}`, changes: Number(changes) };
   }
 
-  // Only a snapshot with an active transfer needs a progress file. Rotate
-  // its identifier on every full checkpoint, including session replacement.
+  // A progress journal may carry either verified block receipts or scan
+  // statistics. Always bind it to one exact snapshot, even after a restart.
   rotateProgressKey(): void {
     this.db.run("DELETE FROM sync_state WHERE key GLOB 'progress/*'");
-    if (this.db.exec("SELECT 1 FROM transfer_state UNION ALL SELECT 1 FROM download_state LIMIT 1").length) {
-      this.db.run("INSERT INTO sync_state(key,value) VALUES(?,1)", ["progress/" + crypto.randomUUID()]);
-    }
+    this.db.run("INSERT INTO sync_state(key,value) VALUES(?,1)", ["progress/" + crypto.randomUUID()]);
+  }
+
+  recordScanSummary(summary: ScanSummary): void {
+    this.transaction(() => {
+      this.saveDiagnostics(summary.diagnostics);
+      this.setLastSuccessfulSync(summary.at);
+    });
+    // Each statement above writes one row. A mixed change, migration or
+    // rollback must fall through to a regular snapshot in DatabasePersistence.
+    this.scanChanges += 2;
+  }
+
+  pendingScanSummary(changes: number): ScanSummary | undefined {
+    if (!changes || changes !== this.scanChanges) return undefined;
+    const at = this.getLastSuccessfulSync();
+    const diagnostics = this.getDiagnostics();
+    if (at !== undefined && diagnostics) return { at, diagnostics };
   }
 
   progressKey(): string | undefined {
@@ -174,6 +194,8 @@ export class SyncDatabase {
       CREATE TABLE IF NOT EXISTS confirmed_bindings (
         account_key TEXT PRIMARY KEY, confirmed_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS pending_review (path TEXT PRIMARY KEY);
+      CREATE TABLE IF NOT EXISTS sync_diagnostics (id INTEGER PRIMARY KEY, data TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS sync_state (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS download_state (task_id TEXT PRIMARY KEY,binding TEXT NOT NULL,identity TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS download_blocks (task_id TEXT NOT NULL,block_index INTEGER NOT NULL,hash TEXT NOT NULL,size INTEGER NOT NULL,
@@ -211,6 +233,7 @@ export class SyncDatabase {
     this.db.run("CREATE INDEX IF NOT EXISTS remote_nodes_path_nocase ON remote_nodes(path COLLATE NOCASE)");
     this.db.run("CREATE INDEX IF NOT EXISTS sync_base_content_nocase ON sync_base_content(path COLLATE NOCASE)");
     this.pruneLegacyMergeBases();
+    if (this.trimOrdinaryHistory() > 512) this.db.run("VACUUM");
     // Preserve the previous successful time before retiring legacy storage.
     if (this.db.exec("SELECT name FROM sqlite_master WHERE type='table' AND name='logs'").length) {
       this.db.run("INSERT OR IGNORE INTO sync_state(key,value) SELECT 'last_success',MAX(at) FROM logs WHERE level='info' AND phase='idle' AND message IN ('同步完成','已是最新') HAVING MAX(at) IS NOT NULL");
@@ -250,6 +273,7 @@ export class SyncDatabase {
       return result;
     } catch (error) {
       this.transactionDepth--;
+      this.taskOrder = undefined;
       if (outermost) this.db.run("ROLLBACK");
       throw error;
     }
@@ -281,12 +305,22 @@ export class SyncDatabase {
   }
 
   resetSyncState(): void {
+    this.taskOrder = undefined;
     this.transaction(() => {
       this.clearReconciliation();
-      for (const table of ["cursors", "remote_nodes", "sync_base", "sync_base_content", "tasks", "suppressions", "transfer_blocks", "transfer_state", "download_blocks", "download_state"]) {
+      for (const table of ["confirmed_bindings", "cursors", "remote_nodes", "sync_base", "sync_base_content", "tasks", "pending_review", "suppressions", "transfer_blocks", "transfer_state", "download_blocks", "download_state"]) {
         this.db.run(`DELETE FROM ${table}`);
       }
     });
+  }
+
+  pendingReview(): string[] {
+    return (this.db.exec("SELECT path FROM pending_review")[0]?.values ?? []).map(row => String(row[0]));
+  }
+
+  setReviewRequired(path: string, required: boolean): void {
+    const key = normalizeVaultPath(path).toLocaleLowerCase("en-US");
+    this.db.run(required ? "INSERT OR IGNORE INTO pending_review(path) VALUES(?)" : "DELETE FROM pending_review WHERE path=?", [key]);
   }
 
   downloadStates(): DownloadState[] {
@@ -372,12 +406,10 @@ export class SyncDatabase {
   discardRemoteSnapshot(): void { this.db.run("DROP TABLE IF EXISTS remote_nodes_staging"); }
 
   saveDiagnostics(value: unknown): void {
-    this.db.run("CREATE TABLE IF NOT EXISTS sync_diagnostics (id INTEGER PRIMARY KEY, data TEXT NOT NULL)");
     this.db.run("INSERT OR REPLACE INTO sync_diagnostics VALUES(1,$data)", { $data: JSON.stringify(value) });
   }
 
   getDiagnostics(): unknown {
-    if (!this.db.exec("SELECT name FROM sqlite_master WHERE name='sync_diagnostics'").length) return undefined;
     const row = rowObject<Record<string, unknown>>(this.db, "SELECT data FROM sync_diagnostics WHERE id=1", {});
     return row ? JSON.parse(String(row.data)) : undefined;
   }
@@ -626,6 +658,7 @@ export class SyncDatabase {
   }
 
   relocateTasks(source: string, destination: string): void {
+    this.taskOrder = undefined;
     const normalizedSource = normalizeVaultPath(source);
     const normalizedDestination = normalizeVaultPath(destination);
     const query = this.db.exec("SELECT id,kind,path,payload FROM tasks WHERE state IN ('queued','retry','failed')")[0];
@@ -684,21 +717,25 @@ export class SyncDatabase {
   }
 
   retryFailedTasks(): number {
+    this.taskOrder = undefined;
     this.db.run("UPDATE tasks SET state='retry',next_run_at=0 WHERE state IN ('retry','failed')");
     return this.db.getRowsModified();
   }
 
   makeRetryTasksRunnable(): number {
+    this.taskOrder = undefined;
     this.db.run("UPDATE tasks SET next_run_at=0 WHERE state='retry'");
     return this.db.getRowsModified();
   }
 
   retryTask(id: string): boolean {
+    this.taskOrder = undefined;
     this.db.run("UPDATE tasks SET state='retry',next_run_at=0 WHERE id=$id AND state IN ('retry','failed')", { $id: id });
     return this.db.getRowsModified() === 1;
   }
 
   removeFailedTask(id: string): boolean {
+    this.taskOrder = undefined;
     return this.transaction(() => {
       this.db.run("DELETE FROM tasks WHERE id=$id AND state IN ('retry','failed')", { $id: id });
       if (this.db.getRowsModified() !== 1) return false;
@@ -708,6 +745,7 @@ export class SyncDatabase {
   }
 
   replacePendingTask(id: string, replacement: NewSyncTask): boolean {
+    this.taskOrder = undefined;
     return this.transaction(() => {
       this.db.run("DELETE FROM tasks WHERE id=$id AND state IN ('queued','retry','failed')", { $id: id });
       if (this.db.getRowsModified() !== 1) return false;
@@ -718,20 +756,14 @@ export class SyncDatabase {
   }
 
   updateTaskPayload(id: string, payload: unknown): void {
+    this.taskOrder = undefined;
     this.db.run("UPDATE tasks SET payload=$payload WHERE id=$id", { $id: id, $payload: JSON.stringify(payload) });
   }
 
   updateTaskPlan(id: string, nid: string | undefined, payload: unknown, path?: string): void {
+    this.taskOrder = undefined;
     this.db.run(`UPDATE tasks SET nid=$nid,payload=$payload${path === undefined ? "" : ",path=$path"} WHERE id=$id`, {
       $id: id, $nid: nid ?? null, $payload: JSON.stringify(payload), ...(path === undefined ? {} : { $path: normalizeVaultPath(path) }),
-    });
-  }
-
-  retargetRunningRename(id: string, replacement: NewSyncTask): void {
-    this.db.run(`UPDATE tasks SET kind='local-rename',path=$path,nid=$nid,payload=$payload
-      WHERE id=$id AND state='running' AND kind IN ('rename','move')`, {
-      $id: id, $path: normalizeVaultPath(replacement.path), $nid: replacement.nid ?? null,
-      $payload: JSON.stringify(replacement.payload),
     });
   }
 
@@ -799,6 +831,7 @@ export class SyncDatabase {
   }
 
   enqueue(task: NewSyncTask): void {
+    this.taskOrder = undefined;
     const normalizedPath = normalizeVaultPath(task.path);
     let existing: unknown;
     if (this.enqueueLookup) {
@@ -834,58 +867,73 @@ export class SyncDatabase {
   }
 
   markTaskRunning(id: string): void {
+    this.taskOrder = undefined;
     this.db.run("UPDATE tasks SET state='running' WHERE id=$id AND state IN ('queued','retry')", { $id: id });
+  }
+
+  private order(kinds?: TaskKind[], dependencies = false, ids?: readonly string[]): TaskOrder {
+    if (!this.taskOrder?.matches(kinds, dependencies, ids)) {
+      this.taskOrder = new TaskOrder(this.listPendingTasks(), kinds, dependencies, ids);
+    }
+    return this.taskOrder;
   }
 
   claimNextRunnableTask(now = Date.now(), kinds?: TaskKind[], dependencies = false, ids?: readonly string[]): SyncTask | undefined {
     if (ids?.length === 0) return undefined;
-    const kindClause = kinds?.length ? ` AND kind IN (${kinds.map((_, index) => `$kind${index}`).join(",")})` : "";
-    const params: Record<string, string | number> = { $now: now };
-    kinds?.forEach((kind, index) => { params[`$kind${index}`] = kind; });
-    ids?.forEach((id, index) => { params[`$id${index}`] = id; });
-    const idClause = ids ? ` AND id IN (${ids.map((_, index) => `$id${index}`).join(",")})` : "";
     return this.transaction(() => {
-      const row = rowObject<Record<string, unknown>>(this.db,
-        `SELECT id FROM tasks WHERE state IN ('queued','retry') AND next_run_at<=$now${kindClause}${idClause}${dependencies ? this.dependencyClause() : ""}
-         ORDER BY next_run_at,rowid LIMIT 1`, params);
-      if (!row) return undefined;
-      this.db.run("UPDATE tasks SET state='running' WHERE id=$id AND state IN ('queued','retry')", { $id: String(row.id) });
-      if (this.db.getRowsModified() !== 1) return undefined;
-      const claimed = rowObject<Record<string, unknown>>(this.db, "SELECT * FROM tasks WHERE id=$id", { $id: String(row.id) });
-      return claimed ? this.taskFromRow(claimed) : undefined;
+      for (;;) {
+        const id = this.order(kinds, dependencies, ids).take(now);
+        if (!id) return undefined;
+        this.db.run("UPDATE tasks SET state='running' WHERE id=$id AND state IN ('queued','retry') AND next_run_at<=$now",
+          { $id: id, $now: now });
+        if (this.db.getRowsModified() !== 1) {
+          this.taskOrder = undefined;
+          continue;
+        }
+        const row = rowObject<Record<string, unknown>>(this.db, "SELECT * FROM tasks WHERE id=$id", { $id: id });
+        return row ? this.taskFromRow(row) : undefined;
+      }
     });
-  }
-
-  private dependencyClause(): string {
-    return ` AND NOT EXISTS (SELECT 1 FROM tasks parent WHERE parent.id<>tasks.id
-      AND parent.state IN ('queued','running','retry','failed') AND
-      ((((parent.kind='mkdir' AND tasks.kind IN ('mkdir','upload')) OR
-        (parent.kind='download' AND tasks.kind='download' AND json_extract(parent.payload,'$.remote.kind')='directory'))
-        AND lower(substr(tasks.path,1,length(parent.path)+1))=lower(parent.path||'/'))
-        OR parent.id=json_extract(tasks.payload,'$.derivedFrom')))`;
   }
 
   nextTaskTime(kinds?: TaskKind[], dependencies = false, ids?: readonly string[]): number | undefined {
     if (ids?.length === 0) return undefined;
-    const clause = kinds?.length ? ` AND kind IN (${kinds.map((_, index) => `$kind${index}`).join(",")})` : "";
-    const params: Record<string, string> = {};
-    kinds?.forEach((kind, index) => { params[`$kind${index}`] = kind; });
-    ids?.forEach((id, index) => { params[`$id${index}`] = id; });
-    const idClause = ids ? ` AND id IN (${ids.map((_, index) => `$id${index}`).join(",")})` : "";
-    const row = rowObject<{ at: number | null }>(this.db,
-      `SELECT MIN(next_run_at) AS at FROM tasks WHERE state IN ('queued','retry')${clause}${idClause}${dependencies ? this.dependencyClause() : ""}`, params);
-    return row?.at == null ? undefined : Number(row.at);
+    return this.order(kinds, dependencies, ids).nextTime();
   }
 
-  failBlockedTasks(): void {
-    // A terminal parent failure must not generate a cascade of server requests.
-    this.db.run(`UPDATE tasks SET state='failed',last_error='父目录或前置任务同步失败，请先重试前置任务'
-      WHERE state IN ('queued','retry') AND NOT (1=1${this.dependencyClause()})`);
+  failBlockedTasks(ids?: readonly string[]): void {
+    const blocked = this.order(undefined, true, ids).blockedIds();
+    if (!blocked.length) return;
+    this.taskOrder = undefined;
+    this.transaction(() => {
+      for (const id of blocked) {
+        this.db.run(`UPDATE tasks SET state='failed',last_error='父目录或前置任务同步失败，请先重试前置任务'
+          WHERE id=? AND state IN ('queued','retry')`, [id]);
+      }
+    });
   }
 
-  completeTask(id: string): void { this.db.run("UPDATE tasks SET state='done',last_error=NULL WHERE id=$id", { $id: id }); }
+  private trimOrdinaryHistory(): number {
+    // Completed recycles are receipts used to reconcile stale cloud listings.
+    // Other completions carry no retry state. Keep the newest 256 in batches.
+    this.db.run(`DELETE FROM tasks WHERE kind<>'recycle' AND state='done' AND rowid < (
+      SELECT rowid FROM tasks WHERE kind<>'recycle' AND state='done' ORDER BY rowid DESC LIMIT 1 OFFSET 255
+    )`);
+    return this.db.getRowsModified();
+  }
+
+  completeTask(id: string): void {
+    this.db.run("UPDATE tasks SET state='done',last_error=NULL WHERE id=$id", { $id: id });
+    if (!this.db.getRowsModified()) return;
+    this.taskOrder?.complete(id);
+    if (++this.completedSinceTrim >= 256) {
+      this.trimOrdinaryHistory();
+      this.completedSinceTrim = 0;
+    }
+  }
 
   deferTask(id: string, message?: string): void {
+    this.taskOrder = undefined;
     this.db.run("UPDATE tasks SET state='queued',next_run_at=0,last_error=$error WHERE id=$id AND state='running'",
       { $id: id, $error: message ?? null });
   }
@@ -903,6 +951,7 @@ export class SyncDatabase {
     remoteByPath: ReadonlyMap<string, { nid: string; version?: number }>,
     localPaths: ReadonlySet<string>,
     currentRemoteVersion?: number,
+    restoreBase: (path: string, snapshot: SyncSnapshot) => void = (path, snapshot) => this.putBase(path, snapshot),
   ): number {
     const remote = new Map([...remoteByPath].map(([path, node]) => [
       normalizeVaultPath(path).toLocaleLowerCase("en-US"), node,
@@ -914,6 +963,7 @@ export class SyncDatabase {
       const row = Object.fromEntries(query.columns.map((column, index) => [column, values[index]]));
       return this.taskFromRow(row);
     });
+    this.taskOrder = undefined;
     let requeued = 0;
     this.transaction(() => {
       for (const task of tasks) {
@@ -962,7 +1012,7 @@ export class SyncDatabase {
           this.removeCompletedRecycleTask(task.id);
           continue;
         }
-        this.putBase(task.path, snapshot);
+        restoreBase(task.path, snapshot);
         this.db.run("UPDATE tasks SET state='queued',next_run_at=0,last_error=NULL WHERE id=$id", { $id: task.id });
         requeued++;
       }
@@ -971,12 +1021,14 @@ export class SyncDatabase {
   }
 
   failTask(id: string, error: string, retryAt?: number): void {
+    this.taskOrder = undefined;
     this.db.run("UPDATE tasks SET state=$state,attempt=attempt+1,next_run_at=$next,last_error=$error WHERE id=$id", {
       $state: retryAt === undefined ? "failed" : "retry", $next: retryAt ?? Date.now(), $error: error.slice(0, 1000), $id: id,
     });
   }
 
   recoverInterruptedTasks(forceReconciliation = false): number {
+    this.taskOrder = undefined;
     this.db.run("UPDATE tasks SET state='queued',next_run_at=0,last_error=NULL WHERE state='running' OR (state='retry' AND last_error IN ('Interrupted by shutdown','同步已停止'))");
     const count = this.db.getRowsModified();
     if (count || forceReconciliation) this.requireReconciliation();
@@ -1049,6 +1101,7 @@ export class SyncDatabase {
   }
 
   removeTasks(ids: readonly string[]): void {
+    this.taskOrder = undefined;
     this.transaction(() => {
       for (const id of ids) {
         this.clearTransfer(id);
@@ -1058,6 +1111,7 @@ export class SyncDatabase {
   }
 
   skipRunningTask(id: string): void {
+    this.taskOrder = undefined;
     this.transaction(() => {
       const children = new Map<string, string[]>();
       for (const task of this.listPendingTasks()) {
@@ -1117,7 +1171,6 @@ export class SyncDatabase {
   clearProductionBinding(): void {
     this.transaction(() => {
       this.resetSyncState();
-      this.db.run("DELETE FROM confirmed_bindings");
       this.db.run("DELETE FROM sync_state");
     });
   }
@@ -1125,6 +1178,7 @@ export class SyncDatabase {
   export(): Uint8Array {
     // sql.js closes and reopens the connection, resetting total_changes().
     this.exports++;
+    this.scanChanges = 0;
     this.blocks = [];
     return this.db.export();
   }

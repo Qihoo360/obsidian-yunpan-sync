@@ -39,12 +39,12 @@
 3. 打开插件设置，点击 **登录**，在浏览器中完成 360AI 云盘授权。
 4. 在云端目录选择器中选择已有文件夹，或创建一个新文件夹作为当前 Vault 的同步目录。
 5. 新安装默认使用 **自动** 模式；也可以点击左侧功能区的同步图标，或从命令面板运行 **360AI Cloud Sync: 立即同步**。
-6. 自动模式会主动检测并弹出首次同步任务列表；弹窗显示后倒计时 10 秒，超时按当前勾选项继续，也可立即继续或取消。取消后本次打开 Obsidian 期间不再自动弹出，可点击“立即同步”重新确认。
+6. 自动模式会打开首次任务预览。只有全部任务都是新增或列表为空时，才会在 10 秒后自动继续。涉及删除、覆盖、改名或冲突处理时，需主动点击“继续”。取消首次确认后，本次打开 Obsidian 期间可通过“立即同步”重新确认。
 
 移动端进入设置页会先显示“准备登录…”，准备好后点击“登录”直接打开授权链接。若浏览器未打开，仍可使用“打开授权页面”或复制授权链接；准备失败时点击“重试准备”。
 
 > [!IMPORTANT]
-> 首次同步前请备份 Vault。双向同步会传播删除操作；如果同一路径在两端都有不同内容，插件会保留冲突副本，但备份仍是最稳妥的恢复方式。
+> 首次同步前请备份笔记库。双向同步会传播删除。覆盖和还原模式可能替换整个目录，选择本地优先或服务器优先也可能直接覆盖另一端的同名文件。
 
 ### 同步模式
 
@@ -58,27 +58,34 @@
 
 断网只会临时中断同步，不会关闭自动同步。恢复网络后，自动和低频自动模式立即继续未完成任务并检查两端变化，之后按原模式运行；手动模式等待操作。移动端在后台联网时，回到 Obsidian 前台后再继续。断网或切后台中断首次任务确认时，恢复后会重新展示确认；用户主动取消仍等待手动操作。
 
+### 同步方向和任务选择
+
+- **普通单向同步** 只从来源端向目标端写入。以上次同步记录为准，若目标端未变更，来源端删除也会传过去。例如使用“仅接收”时，云端删除会移除未修改的本地文件。若本地已独立编辑或删除，插件会保留本地状态，后续仅接收也不会自动覆盖或恢复它。“仅发送”对云端作同样保护。
+- **覆盖和还原** “仅发送：覆盖云端变更”以本地为准，“仅接收：还原本地变更”以云端为准。目标端独有内容可能被删除。同名文件和目录互换时，目录中的内容也会受影响。
+- **比较依据** 同名文件都有内容哈希时比较哈希，否则同时比较大小和修改时间。首次同步遇到内容不同的同名文件，普通单向同步保留目标端，双向同步按冲突策略处理。
+- **勾选范围** 取消子文件删除，会一起取消其所在目录的删除。取消新建目录会取消依赖它的子任务。冲突处理和可能的合并回写、上传副本一起勾选。取消预览或取消勾选的删除、覆盖操作在后续自动同步时保持暂停。请在“立即同步”中重新确认。手动完整比较发现两端已一致时，旧的暂停记录会解除。已确认的同步策略仍适用于之后的新变更。
+
 ### 同步过程与恢复
 
-- **远端索引**：首次及后续检测只读取绑定云端目录及其子目录的元数据，每页 200 项、顺序分页，不遍历账号其他目录，不下载文件内容。后续先检查轻量账号版本，版本未变化时复用绑定目录索引；版本变化时只重新读取绑定目录。分页前后校验版本，完整读取后原子切换，失败或停止保留上次完整索引；升级时保留同步基线、任务和上传恢复信息。
-- **任务预览**：首次同步展示上传、下载、新建目录、删除、重命名和移动等计划任务，每页 100 条；搜索防抖 150ms，跨页保留勾选，“全选”覆盖全部搜索结果。首次确认弹窗倒计时 10 秒后自动按当前勾选项执行（包括勾选的删除操作），点击取消可停止。
+- **远端索引** 只读取已绑定目录及子目录的元数据，默认按每页 500 项顺序请求，实际页长由服务端决定。版本未变且上次索引完整时复用索引。目录列表和总数持续不一致时，保留未确认的旧记录，暂停受影响路径的删除，下轮重新检测。
+- **任务预览** 每页 100 条。搜索在输入停止 150 毫秒后生效，“全选”覆盖所有匹配页。搜索、翻页或调整勾选会停止首次倒计时。手动同步可选“本次生效”或“同步设置”，后者在本轮完成后保存策略。取消预览不会推进同步基线。
 - **传输进度**：手动同步时，弹窗、状态栏和右侧面板统一显示本轮全部上传、下载的总进度；百分比独立显示，等待、同步中、失败和完成具有明确文字与图标。自动和低频后台同步保持界面安静，仍可随时打开同步进度查看当前运行。同步中文件优先，已完成文件放到底部折叠区，两区各自分页；切换文件不重置同步图标动画。
 - **目录选择**：首次登录必须明确选择云端目录，取消后等待操作；选择记录按当前笔记库、账号和云空间保存。缓存目录失效时重新选择。
-- **失败重试**：临时错误等待退避后自动继续，等待可停止，不计入最终失败。取消、断网和关机中断保留任务；自动模式重启后继续，手动模式等待操作。可重试单个或全部最终失败任务。
+- **失败重试** 临时错误会退避重试。断网或重启后，手动点击“立即同步”并沿用相同文件版本和同步方向，可复用已校验的下载块。两种生效范围都支持续传。单项重试只处理所选路径及其依赖，不会重试无关的失败任务。
 - **忽略文件**：失败文件可选择“忽略此文件”，按当前笔记库内的完整路径保存排除规则，后续不再上传或下载该路径，保留两端文件和基线。同名但不同目录的文件不受影响；在“过滤规则”中删除或停用对应排除项并保存可取消忽略。“删除记录”仅清除失败记录，下轮仍会重新检测。
 - **过滤规则**：可按文件名、目录或通配符包含或排除内容，支持启停、调整顺序和区分大小写；规则按列表从上到下匹配，最后命中的规则生效，同时作用于上传、下载和本地变更监听。
-- **完整性校验**：上传和下载使用文件哈希及分块哈希校验，下载完成后再替换目标文件。
-- **同步状态**：手动同步时状态栏展示当前阶段，内容无变化时会明确提示“本地与云端已是最新”；后台自动同步保持状态栏稳定，错误仍会提示。
+- **完整性校验** 下载完成后校验内容，覆盖或删除本地文件前再次核对原件。云端覆盖和回收前复查文件标识及版本。最后一次检查与云端提交之间仍可能发生并发修改。
+- **同步状态** 总结显示本轮处理结果。按路径或大小规则排除的项目与其他跳过项分开计数，可展开查看具体路径和原因。
 - **响应与阶段** 本地扫描、索引处理和任务生成每处理 100 项或约 8 毫秒让出一次主线程。手动同步展示云端请求、索引处理、本地扫描、任务生成、传输、校验和保存进度。界面通常每 200 毫秒最多刷新一次，完成、停止及错误立即显示。性能统计仅保留最近一次运行的阶段耗时、数量和最长处理批次。
-- **本地文件变化** 扫描时遇到文件被改写或短暂消失，插件会单独重读该文件，最多额外尝试两次。如果文件仍在变化，插件会保留两端文件和同步基线，在跳过清单中显示路径，下次同步再检查。
-- **文件传输** 上传和下载共享 5 个文件槽位。目录、删除、移动和重命名串行，父目录成功后才执行子任务。下载地址查询最多同时执行 3 个，启动间隔至少 50 毫秒。其他 OpenAPI 请求串行，启动间隔至少 200 毫秒。限流后同一账号的请求共同退避，下载地址查询在最近一次限流后的 60 秒内按串行规则执行。
+- **本地文件变化** 扫描时对短暂变化的文件最多重读两次。反复变化的路径会单独推迟，其他可安全处理的文件继续同步。移动端在前台短时复用未变化文件的哈希，文件事件、回到前台或手动修复会让相应缓存失效。
+- **文件传输** 上传和下载最多同时处理 5 个文件。移动端还按预计同时处理的文件大小控制并发，预算为 48 MiB，超过预算的单个文件独立传输。目录、删除、移动和重命名串行，父目录成功后才执行子任务。下载地址查询最多同时执行 3 个，启动间隔至少 50 毫秒。其他 OpenAPI 请求串行，启动间隔至少 200 毫秒。限流后同一账号的请求共同退避，下载地址查询在最近一次限流后的 60 秒内按串行规则执行。
 - **校验与续传** 桌面端哈希与上传按 512 KiB 分块读取，下载范围请求每次最多 1 MiB。新下载的单块文件直接校验并保存。多块文件在重启后校验缓存并补传缺失块，整份文件校验通过后再替换目标。移动端最终仍使用整文件写入。
 
 ### 冲突处理
 
 自动合并使用保存在本机的 UTF-8 文本基线，每份最多 1 MiB。图片、PDF 等附件只保留同步所需的元数据。升级时会清理旧的附件内容缓存。合并限制不改变文件同步大小设置。
 
-两端都修改了同一文件时，插件按所选冲突策略处理。使用默认策略时，能安全合并的文本会自动合并。无法合并时，插件会保留冲突副本。
+双向同步遇到同名文件两端都修改时，默认合并互不重叠的文本修改。选择带冲突标记的合并策略时，重叠部分会同时保留两侧的原文。选择“本地优先”或“服务器优先”时，用所选版本直接覆盖另一个文件。普通上传在执行前检查预计新增容量。需要先尝试合并时，插件在改写原文前按合并后的实际增量或完整副本大小检查空间。默认策略无法安全合并时，按以下方式保留副本。
 
 1. 本地文件会被保存为 `文件名 (冲突文件-设备名-YYYYMMDD-HHmmss).扩展名`，文件夹为 `文件夹名 (冲突文件夹-设备名-YYYYMMDD-HHmmss)`；时间采用设备本地时区。
    名称超长时，保留原名称的首尾、完整扩展名，并加入原路径的 8 位短哈希；中文后缀和重名序号一并计入 255 字节及 255 个 UTF-16 编码单元的限制。完整原始路径保存在本机冲突记录中，状态面板会提示名称已缩短。
@@ -150,7 +157,7 @@ Requires Obsidian **1.11.4 or later** on Desktop, Android, and iOS. If the commu
 On mobile, wait for sign-in preparation to finish, then tap **登录** to open the authorization link directly. If the browser does not open, use **打开授权页面** or copy the link. If preparation fails, tap **重试准备** to retry.
 
 > [!IMPORTANT]
-> Back up your vault before the first sync. Two-way sync propagates deletions. The plugin preserves a conflict copy when both sides contain different content at the same path, but a backup remains the safest recovery option.
+> Back up your vault before the first sync. Two-way sync propagates deletions. Overwrite and restore modes can replace entire folders. Preferring the local or cloud version can overwrite the other file directly.
 
 ### Sync Modes
 
@@ -164,26 +171,33 @@ The **Sync now** command remains available in every mode. Stop and pause persist
 
 Going offline temporarily interrupts synchronization without disabling automatic sync. Automatic and scheduled modes resume pending work and check both sides immediately after reconnection, then continue their normal schedules. Manual mode waits for an action. Mobile resumes after returning to the foreground. An initial task preview interrupted by connectivity or backgrounding can reopen on recovery; a user dismissal still requires a manual action.
 
+### Direction and selection
+
+- **Send only and receive only** propagate source deletions when the destination has stayed unchanged since the last common version. For example, receive only will remove an unchanged local file after a cloud deletion. It preserves a local edit or independent local deletion across later runs. Send only applies the same protection to the cloud.
+- **Overwrite and restore** use the source as authoritative. They can delete destination-only files and replace a folder and its contents with a file.
+- **File comparison** uses content hashes when both are available. Otherwise, both size and modification time must match. On first sync, a same-name mismatch keeps the destination in ordinary one-way modes and follows the conflict policy in two-way mode.
+- **Selection** links conflicts to any merge upload or copy. Deselecting a child deletion also deselects its parent deletion. Deselecting a new directory drops dependent tasks. Cancelling a preview or deselecting a deletion or overwrite puts that operation on hold during automatic sync. Review it in **Sync now**. A full manual comparison also clears the hold if both sides already match. The confirmed policy still applies to later changes.
+
 ### Progress and Recovery
 
-- **Remote index**: Read only the bound directory and its descendants, in sequential pages of 200 nodes. Detection never downloads file contents. A filename error protects the affected subtree and baseline while complete branches continue; network failure or cancellation retains the previous index.
-- **Task review**: Preview planned operations in pages of 100. Search uses a 150ms debounce; selection persists across pages and select-all covers every search result.
+- **Remote index** The plugin requests metadata for the bound directory and its descendants in sequential pages of up to 500 entries by default. A complete index can be reused when the account version is unchanged. If totals remain inconsistent after retries, the plugin retains uncertain entries, defers affected deletions and checks again on the next run.
+- **Task review** Each page shows up to 100 tasks. Search waits 150 ms after typing. Select-all covers every matching page. Search, pagination or changing a selection stops the initial countdown. Manual policy changes can apply once or be saved after a successful run. Cancelling the preview keeps the previous baseline.
 - **Transfer progress**: Manual sync shows overall progress across all uploads and downloads in the dialog, status bar, and sidebar. Automatic and scheduled background runs stay quiet, while the progress view remains available on demand. Percentages remain fully visible, and file states use explicit text and icons. Active files come first; completed files move into a collapsed history section with separate pagination. Switching files does not restart the sync icon animation.
 - **Directory selection**: Explicitly choose a cloud directory before the first scan. Choices are cached per account and cloud space within this vault; missing directories require a new selection.
-- **Retry and resume**: Temporary errors wait for automatic retry without appearing as final failures. Interrupted tasks and verified download blocks survive restart. Automatic mode resumes pending work; manual mode waits for an action. Stop remains cancellable during retry waits.
+- **Retry and resume** Temporary errors retry after a delay. After an interruption, **Sync now** can reuse verified blocks with the same file version and direction, whether the policy applies once or is saved. Retrying a single failed task includes the selected path and its prerequisites. Other failures remain pending.
 - **Ignore a file**: Failed files offer an ignore action that saves a full-path exclusion in this vault. Later runs skip uploads and downloads for that path, preserving both copies and the baseline. Same-named files in other directories are unaffected. Remove or disable the exclusion in Filter rules and save to resume syncing. Deleting a failure record only clears its history; later runs still detect the file.
-- **Integrity checks**: Verify whole-file and block hashes during transfer, and replace a downloaded target only after validation succeeds.
-- **Clear outcomes**: Manual sync uses the status bar to report the current phase and explicitly says when local and cloud content are already up to date. Background errors remain visible without turning successful runs into repeated notifications.
+- **Integrity checks** The plugin verifies downloads and rechecks local contents before an overwrite or deletion. It rechecks cloud identity and version before overwriting or recycling an item. A concurrent writer can still change the cloud item between the final check and the server commit.
+- **Clear outcomes** Expand the summary to see paths and reasons. Rule exclusions and other skipped paths are counted separately from work completed across the run.
 - **Responsive processing** Scanning, indexing and planning yield after at most 100 items or about 8 ms. Manual progress distinguishes transfer, verification and saving. The UI refreshes at most once per 200 ms and immediately on completion, interruption or error. Performance statistics retain only the latest run’s phase timings, counts and longest processing batch.
-- **Local edits** If a file changes or briefly disappears during a scan, the plugin retries that file up to twice. Persistent changes protect both copies and the baseline. The skipped list shows the path and the next sync checks the file again.
-- **Transfer scheduling** Uploads and downloads share five file slots. Directory, delete, move and rename operations remain sequential and respect parent dependencies. Up to three download address lookups can overlap, with starts at least 50 ms apart. Other OpenAPI calls remain sequential with starts at least 200 ms apart. Rate limits pause requests across the account and restore serial scheduling for 60 seconds after the last limit.
+- **Local edits** The plugin retries a transient scan failure up to twice. It defers repeatedly changing paths while other eligible files continue. On mobile, an in-memory cache briefly reuses hashes for unchanged files. File events, foreground recovery and manual repair invalidate the relevant entries.
+- **Transfer scheduling** Uploads and downloads share up to five file slots. Mobile also budgets 48 MiB of estimated file sizes across concurrent transfers. A file larger than the budget runs alone. Directory, delete, move and rename operations remain sequential and respect parent dependencies. Up to three download address lookups can overlap, with starts at least 50 ms apart. Other OpenAPI calls remain sequential with starts at least 200 ms apart. Rate limits pause requests across the account and restore serial scheduling for 60 seconds after the last limit.
 - **Verification and resume** Desktop hashing and uploads use 512 KiB reads. Download ranges are capped at 1 MiB. New single-block downloads go directly to verification and saving. Multi-block downloads reuse verified cached blocks after interruptions. The plugin verifies the entire file before replacing the target. Mobile adapters write the final file using a whole-file buffer.
 
 ### Conflict Handling
 
 Automatic merging uses locally stored UTF-8 text baselines of up to 1 MiB each. The plugin keeps metadata for attachments such as images and PDFs and removes legacy attachment contents from the baseline cache on upgrade. These limits do not change the transfer size settings.
 
-When both copies change, the selected conflict policy applies. The default policy merges text where possible and preserves a conflict copy when a safe merge is unavailable.
+In two-way sync the default policy merges non-overlapping text edits. Marker mode preserves both sides of overlapping edits in the merged text. Preferring one side directly overwrites the other file. The plugin checks known uploads before executing the plan. For a conditional merge it checks the actual increase in size or the full copy size before modifying the original. When the default policy cannot safely merge changes, the plugin preserves a conflict copy as follows.
 
 1. Local files are saved as `name (冲突文件-device-YYYYMMDD-HHmmss).ext`; folders use `name (冲突文件夹-device-YYYYMMDD-HHmmss)`. Timestamps use the device timezone.
    Long names retain their beginning, ending and full extension, with an 8-digit path hash. The suffix and collision sequence count toward both the 255-byte and 255-UTF-16-unit segment budgets. The complete original path is retained in the local conflict record, and the status panel indicates shortened names.
@@ -213,7 +227,7 @@ When both copies change, the selected conflict policy applies. The default polic
 
 ### Before You Sync
 
-- Desktop, Android, and iOS support manual, automatic, and scheduled synchronization. New installations default to automatic mode; upgrades preserve a saved valid mode. Automatic mode starts initial detection and opens a task preview after sign-in. The initial preview automatically confirms the current selection after 10 seconds, including selected deletions; cancel to stop. Cancellation suppresses automatic prompts for that binding until Obsidian is reopened; manual sync can reopen the preview. On mobile, automatic and scheduled synchronization run only while Obsidian is in the foreground; backgrounding or locking the device pauses and saves the queue, then resumes the selected mode when Obsidian returns to the foreground.
+- Desktop, Android and iOS support manual, automatic and scheduled synchronization. New installations default to automatic. Upgrades preserve the saved mode. Only an untouched first preview with additions alone or an empty list can start after 10 seconds. Deletions, overwrites, renames and conflicts require a click in the preview. Cancelling the initial preview suppresses prompts until Obsidian reopens. Use **Sync now** to review it again. Mobile saves the queue on backgrounding or screen lock and resumes the selected mode in the foreground.
 - Historical mobile OAuth device validation is documented in the [verification record](RELEASE.md#真实设备验证记录); see the release notes for validation of newer changes.
 - Android and iOS request the mobile authorization page through MCP. Desktop uses the desktop authorization page and an HTTPS completion page. Both return through the Obsidian protocol with PKCE protection.
 - Every sync refreshes membership and quota information. Expired membership, insufficient remaining storage, or unreliable upload quota information pauses the run without discarding tasks; retry after renewal or expansion.

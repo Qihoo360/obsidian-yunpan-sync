@@ -35,6 +35,10 @@ describe("sync policy copy", () => {
 
   it("includes shared basis and risk copy", () => {
     expect(SYNC_POLICY_BASIS).toContain("上次同步记录");
+    expect(SYNC_POLICY_BASIS).toContain("内容哈希");
+    expect(SYNC_POLICY_BASIS).toContain("大小和修改时间");
+    expect(SYNC_POLICY_BASIS).not.toMatch(/宽松模式|严格模式/);
+    expect(SYNC_POLICY_RISK).toContain("目标端独立修改或删除");
     expect(SYNC_POLICY_RISK).toContain("备份");
   });
 

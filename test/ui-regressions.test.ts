@@ -921,6 +921,44 @@ describe("initial sync countdown", () => {
   afterEach(() => { vi.clearAllTimers(); vi.useRealTimers(); });
   const tasks = [{ id: "upload", path: "note.md", kind: "upload", payload: {} }] as SyncTask[];
 
+  it.each([
+    ["download", { local: { kind: "file" }, remoteDeleted: true }, "删除本地文件"],
+    ["download", { local: { kind: "directory" }, remoteDeleted: true }, "删除本地目录"],
+    ["recycle", { remote: { kind: "directory" } }, "删除云端目录及内容"],
+    ["upload", { remote: { kind: "file" } }, "覆盖云端文件"],
+    ["download", { local: { kind: "file" } }, "覆盖本地文件"],
+  ] as const)("requires a user click for %s %o", async (kind, payload, action) => {
+    vi.useFakeTimers();
+    const modal = new SyncTaskPreviewModal({ app: {} } as never, [{ id: "op", path: "x", kind, payload }] as SyncTask[], "/vault", true);
+    const resolve = vi.fn();
+    const choice = modal.choose().then(resolve);
+    const root = modal.contentEl as unknown as InstanceType<typeof Element>;
+    expect(root.all().some(el => el.text === action)).toBe(true);
+    expect(root.all().some(el => el.text.includes("自动确认"))).toBe(false);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(resolve).not.toHaveBeenCalled();
+    root.all().find(el => el.text === "继续 (1)")!.listeners.get("click")!();
+    await choice;
+    expect(resolve).toHaveBeenCalledWith(new Set(["op"]));
+  });
+
+  it("shows both possible conflict destinations and toggles conditional writes together", async () => {
+    const tasks = [
+      { id: "conflict", path: "a.md", kind: "download", payload: { conflict: true, mayMerge: true, local: {} } },
+      { id: "child", path: "copy.md", kind: "upload", payload: { derivedFrom: "conflict", mergeTarget: "a.md" } },
+    ] as SyncTask[];
+    const modal = new SyncTaskPreviewModal({ app: {} } as never, tasks, "/vault/", true);
+    const choice = modal.choose();
+    const root = modal.contentEl as unknown as InstanceType<typeof Element>;
+    expect(root.all().some(el => el.text.includes("/vault/a.md 或 /vault/copy.md"))).toBe(true);
+    const checkbox = () => root.all().filter(el => el.tag === "input" && el.listeners.has("change"))[2]!;
+    checkbox().checked = false; checkbox().listeners.get("change")!();
+    expect(root.all().find(el => el.text === "继续 (0)")!.disabled).toBe(true);
+    checkbox().checked = true; checkbox().listeners.get("change")!();
+    root.all().find(el => el.text === "继续 (2)")!.listeners.get("click")!();
+    expect(await choice).toEqual(new Set(["conflict", "child"]));
+  });
+
   it("shows ten seconds and confirms only at the timeout", async () => {
     vi.useFakeTimers();
     const modal = new SyncTaskPreviewModal({ app: {} } as never, tasks, "/Obsidian/", true);
@@ -952,7 +990,7 @@ describe("initial sync countdown", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it("uses the current selection and allows an empty vault", async () => {
+  it("stops the countdown for a cleared selection but allows an untouched empty vault", async () => {
     vi.useFakeTimers();
     const modal = new SyncTaskPreviewModal({ app: {} } as never, tasks, "/Obsidian/", true);
     const choice = modal.choose();
@@ -960,7 +998,11 @@ describe("initial sync countdown", () => {
     const checkbox = root.all().filter(el => el.tag === "input" && el.listeners.has("change"))[1]!;
     checkbox.checked = false; checkbox.listeners.get("change")!();
     await vi.advanceTimersByTimeAsync(10000);
-    expect(await choice).toEqual(new Set());
+    expect(root.all().some(el => el.text.includes("已停止倒计时"))).toBe(true);
+    expect(root.all().some(el => el.text.includes("10 秒后自动开始"))).toBe(false);
+    expect(root.all().find(el => el.text === "继续 (0)")?.disabled).toBe(true);
+    modal.cancel();
+    expect(await choice).toBeUndefined();
     const empty = new SyncTaskPreviewModal({ app: {} } as never, [], "/Obsidian/", true);
     const emptyChoice = empty.choose();
     await vi.advanceTimersByTimeAsync(10000);
@@ -1073,7 +1115,8 @@ describe("initial sync explanation layout contract", () => {
     const root = modal.contentEl as unknown as InstanceType<typeof Element>;
     const explanation = root.all().find(el => el.tag === "p")!;
     expect(explanation.classes.has("yunpan-sync-task-description")).toBe(true);
-    expect(explanation.text).toContain("10 秒后将按当前勾选项自动开始；不想同步请点击取消。");
+    expect(explanation.text).toContain("10 秒后自动开始");
+    expect(explanation.text).toContain("调整勾选后，需点击继续");
     modal.close();
   });
 

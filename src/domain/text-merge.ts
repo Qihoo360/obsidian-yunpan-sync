@@ -95,46 +95,53 @@ export function mergeText(input: TextMergeInput): TextMergeResult {
   if (!localChanges.length) return { kind: "clean", bytes: input.remote.slice() };
   if (!remoteChanges.length) return { kind: "clean", bytes: input.local.slice() };
   const result: string[] = [];
-  const conflicts: Array<{ local: Change; remote: Change }> = [];
+  let hasConflicts = false;
   let li = 0, ri = 0, cursor = 0;
+  // Apply a side's edits over the whole common interval, including the
+  // unchanged lines before, between and after its replacement hunks.
+  const reconstruct = (changes: Change[], lo: number, hi: number, end: number) => {
+    const lines: string[] = [];
+    let position = cursor;
+    for (let i = lo; i < hi; i++) {
+      const change = changes[i]!;
+      lines.push(...base.lines.slice(position, change.start), ...change.replacement);
+      position = change.end;
+    }
+    lines.push(...base.lines.slice(position, end));
+    return lines;
+  };
   while (li < localChanges.length || ri < remoteChanges.length) {
     const left = localChanges[li], right = remoteChanges[ri];
-    if (!right || (left && left.start < right.start)) {
-      if (right && intersects(left!, right)) {
-        const end = Math.max(left!.end, right.end);
-        result.push(...base.lines.slice(cursor, Math.min(left!.start, right.start)));
-        if (left!.start === right.start && left!.end === right.end && same(left!.replacement, right.replacement)) {
-          result.push(...left!.replacement);
-        } else {
-          result.push("<<<<<<< LOCAL", ...left!.replacement, "=======", ...right.replacement, ">>>>>>> REMOTE");
-          conflicts.push({ local: left!, remote: right });
-        }
-        cursor = Math.max(cursor, end); li++; ri++;
-      } else { result.push(...base.lines.slice(cursor, left!.start), ...left!.replacement); cursor = left!.end; li++; }
-    } else if (!left || right.start < left.start) {
-      if (left && intersects(right!, left)) {
-        const end = Math.max(left!.end, right!.end);
-        result.push(...base.lines.slice(cursor, Math.min(left!.start, right!.start)));
-        result.push("<<<<<<< LOCAL", ...left!.replacement, "=======", ...right!.replacement, ">>>>>>> REMOTE");
-        conflicts.push({ local: left!, remote: right! });
-        cursor = Math.max(cursor, end); li++; ri++;
-      } else { result.push(...base.lines.slice(cursor, right!.start), ...right!.replacement); cursor = right!.end; ri++; }
-    } else {
-      // Same start with different ranges. Consume all overlapping hunks so a
-      // chain of edits produces one stable conflict block.
-      let lend = left!.end, rend = right!.end;
-      let lgroup = left!, rgroup = right!;
-      while (li + 1 < localChanges.length && localChanges[li + 1]!.start <= rend) { li++; lend = Math.max(lend, localChanges[li]!.end); lgroup = { start: lgroup.start, end: lend, replacement: lgroup.replacement.concat(localChanges[li]!.replacement) }; }
-      while (ri + 1 < remoteChanges.length && remoteChanges[ri + 1]!.start <= lend) { ri++; rend = Math.max(rend, remoteChanges[ri]!.end); rgroup = { start: rgroup.start, end: rend, replacement: rgroup.replacement.concat(remoteChanges[ri]!.replacement) }; }
-      result.push(...base.lines.slice(cursor, left!.start));
-      if (lgroup.start === rgroup.start && lgroup.end === rgroup.end && same(lgroup.replacement, rgroup.replacement)) result.push(...lgroup.replacement);
-      else { result.push("<<<<<<< LOCAL", ...lgroup.replacement, "=======", ...rgroup.replacement, ">>>>>>> REMOTE"); conflicts.push({ local: lgroup, remote: rgroup }); }
-      cursor = Math.max(cursor, lend, rend); li++; ri++;
+    if (!left || !right || !intersects(left, right)) {
+      const next = !right || (left && left.start < right.start) ? localChanges[li++]! : remoteChanges[ri++]!;
+      result.push(...base.lines.slice(cursor, next.start), ...next.replacement);
+      cursor = next.end;
+      continue;
     }
+    const start = Math.min(left.start, right.start);
+    result.push(...base.lines.slice(cursor, start));
+    cursor = start;
+    const l0 = li++, r0 = ri++;
+    // Hunks on each side are ordered and disjoint. Grow both ends until
+    // neither side bridges the next hunk of the other side.
+    while (true) {
+      if (li < localChanges.length && intersects(localChanges[li]!, remoteChanges[ri - 1]!)) { li++; continue; }
+      if (ri < remoteChanges.length && intersects(remoteChanges[ri]!, localChanges[li - 1]!)) { ri++; continue; }
+      break;
+    }
+    const end = Math.max(localChanges[li - 1]!.end, remoteChanges[ri - 1]!.end);
+    const a = reconstruct(localChanges, l0, li, end);
+    const b = reconstruct(remoteChanges, r0, ri, end);
+    if (same(a, b)) result.push(...a);
+    else {
+      result.push("<<<<<<< LOCAL", ...a, "=======", ...b, ">>>>>>> REMOTE");
+      hasConflicts = true;
+    }
+    cursor = end;
   }
   result.push(...base.lines.slice(cursor));
   const newline = base.newline || local.newline || remote.newline || "\n";
   const finalNewline = base.finalNewline || local.finalNewline || remote.finalNewline;
-  return conflicts.length ? { kind: "conflict", bytes: render(result, newline, finalNewline) }
+  return hasConflicts ? { kind: "conflict", bytes: render(result, newline, finalNewline) }
     : { kind: "clean", bytes: render(result, newline, finalNewline) };
 }

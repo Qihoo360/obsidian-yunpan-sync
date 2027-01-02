@@ -25,7 +25,10 @@ export class SkippedFilesList {
     const section = container.createEl("details", { cls: "yunpan-sync-skipped-files" });
     section.open = pending || this.open;
     section.addEventListener("toggle", () => { this.open = section.open; });
-    section.createEl("summary", { text: pending ? `待处理 ${matches.length} 项（请选择处理方式）` : `已跳过 ${matches.length} 项（保留原文件）`, cls: "yunpan-sync-collapsible-title" });
+    const excluded = matches.filter(file => file.excludedByRule).length;
+    const skipped = matches.length - excluded;
+    const summary = [excluded ? `按规则排除 ${excluded} 项` : "", skipped ? `已跳过 ${skipped} 项` : ""].filter(Boolean).join("，");
+    section.createEl("summary", { text: pending ? `待处理 ${matches.length} 项（请选择处理方式）` : summary + "（保留原文件）", cls: "yunpan-sync-collapsible-title" });
     if (pending) section.createEl("p", { text: "以下云端文件无法下载到当前设备。请选择本次跳过或永久忽略后继续，也可以取消同步并修改云端名称后重试。选择前不会执行同步任务。", cls: "setting-item-description" });
     const page = pageItems(matches, this.page);
     this.page = page.page;

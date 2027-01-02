@@ -1,11 +1,11 @@
-import { BLOCK_BATCH_SIZE, type SyncDatabase, type TransferBlock } from "./database.js";
+import { BLOCK_BATCH_SIZE, type SyncDatabase, type TransferBlock, type ScanSummary } from "./database.js";
 import type { SnapshotFiles } from "./snapshot-files.js";
 import { StorageError } from "./errors.js";
 
 const MAX_BYTES = 16 * 1024;
 
 // The main snapshot owns all sessions, tickets, paths and bindings. A journal
-// can only add a bounded list of completed blocks to that exact snapshot.
+// may add block receipts or the most recent successful no-change scan.
 function valid(block: TransferBlock): boolean {
   if (!block || typeof block.taskId !== "string" || !block.taskId || block.taskId.length > 256 ||
       !Number.isSafeInteger(block.index)) return false;
@@ -14,8 +14,17 @@ function valid(block: TransferBlock): boolean {
     typeof block.hash === "string" && /^[a-f0-9]{64}$/.test(block.hash);
 }
 
-async function checksum(key: string, blocks: readonly TransferBlock[]): Promise<string> {
-  const payload = new TextEncoder().encode(JSON.stringify([key, blocks]));
+function validSummary(value: ScanSummary): boolean {
+  if (!Number.isSafeInteger(value?.at) || value.at < 0 || !value.diagnostics || typeof value.diagnostics !== "object") return false;
+  const counters = value.diagnostics as Record<string, unknown>;
+  const valid = (n: unknown) => typeof n === "number" && Number.isFinite(n) && n >= 0;
+  if (!valid(counters.startedAt) || !valid(counters.durationMs)) return false;
+  return Object.entries(counters).every(([name, count]) => name === "stages"
+    ? !!count && typeof count === "object" && Object.values(count).every(valid) : valid(count));
+}
+
+async function checksum(key: string, data: readonly TransferBlock[] | ScanSummary): Promise<string> {
+  const payload = new TextEncoder().encode(JSON.stringify([key, data]));
   const digest = await crypto.subtle.digest("SHA-256", payload);
   return Array.from(new Uint8Array(digest), value => value.toString(16).padStart(2, "0")).join("");
 }
@@ -37,9 +46,15 @@ export class BlockJournal {
     this.present = true;
     const key = database.progressKey();
     if (!key || bytes.length > MAX_BYTES) return;
-    let entry: { blocks: TransferBlock[]; checksum: string };
+    let entry: { blocks?: TransferBlock[]; summary?: ScanSummary; checksum: string };
     try { entry = JSON.parse(new TextDecoder().decode(bytes)); }
     catch { return; }
+    if (entry?.summary) {
+      if (!entry.blocks && validSummary(entry.summary) && entry.checksum === await checksum(key, entry.summary)) {
+        database.recordScanSummary(entry.summary);
+      }
+      return;
+    }
     const blocks = entry?.blocks;
     if (!Array.isArray(blocks) || !blocks.length || blocks.length >= BLOCK_BATCH_SIZE ||
         !blocks.every(valid) || entry.checksum !== await checksum(key, blocks)) return;
@@ -58,7 +73,16 @@ export class BlockJournal {
 
   async write(key: string, blocks: readonly TransferBlock[], main: SnapshotFiles): Promise<boolean> {
     if (!blocks.every(valid)) return false;
-    const bytes = new TextEncoder().encode(JSON.stringify({ blocks, checksum: await checksum(key, blocks) }));
+    return this.replace({ blocks, checksum: await checksum(key, blocks) }, main);
+  }
+
+  async writeSummary(key: string, summary: ScanSummary, main: SnapshotFiles): Promise<boolean> {
+    if (!validSummary(summary)) return false;
+    return this.replace({ summary, checksum: await checksum(key, summary) }, main);
+  }
+
+  private async replace(record: object, main: SnapshotFiles): Promise<boolean> {
+    const bytes = new TextEncoder().encode(JSON.stringify(record));
     if (bytes.length > MAX_BYTES) return false;
     this.present = true;
     await this.files.replace(bytes, () => main.check());

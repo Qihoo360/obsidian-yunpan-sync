@@ -46,6 +46,56 @@ afterEach(async () => {
 });
 
 describe("bounded desktop file IO", () => {
+  it.each(["empty", "late child", "replaced", "cancelled", "mobile", "permission error"] as const)(
+    "only removes a confirmed empty local folder (%s)", async scenario => {
+      const { root, adapter } = await fixture();
+      const folder = join(root, "notes");
+      await mkdir(folder);
+      const SQL = await initSqlJs({ locateFile: () => "node_modules/sql.js/dist/sql-wasm.wasm" });
+      const database = new SyncDatabase(new SQL.Database());
+      const local = { kind: "directory" as const, size: 0, mtime: 1 };
+      database.putBase("notes", local);
+      const engine = new SyncEngine({ adapter, getAbstractFileByPath: () => null } as never,
+        database, {} as never, {} as never, {} as never, () => DEFAULT_SETTINGS, "account", () => undefined);
+      const remove = vi.spyOn(adapter, "rmdir");
+      if (scenario === "mobile" || scenario === "permission error") {
+        Platform.isDesktopApp = false;
+        vi.spyOn(adapter, "getBasePath").mockImplementation(() => { throw new Error("Unexpected desktop access"); });
+        if (scenario === "permission error") remove.mockRejectedValue(Object.assign(new Error("denied"), { code: "EPERM" }));
+      } else {
+        // Obsidian 1.16.2 on macOS rejects adapter.rmdir(path, false) even for an empty folder.
+        remove.mockRejectedValue(Object.assign(new Error("rm returned EISDIR"), { code: "ERR_FS_EISDIR" }));
+        if (scenario === "cancelled") vi.spyOn(adapter, "getBasePath").mockImplementation(() => { engine.cancel(); return root; });
+      }
+      const list = adapter.list;
+      vi.spyOn(adapter, "list").mockImplementationOnce(async path => {
+        const snapshot = await list(path);
+        if (scenario === "late child") await writeFile(join(folder, "late.md"), "keep");
+        if (scenario === "replaced") {
+          await rmdir(folder);
+          await writeFile(folder, "keep");
+        }
+        return snapshot;
+      });
+      const task = { id: "delete", kind: "download", path: "notes", payload: { local, remoteDeleted: true } };
+      try {
+        const result = (engine as unknown as { download(task: unknown): Promise<void> }).download(task);
+        if (scenario === "late child" || scenario === "replaced") {
+          await expect(result).rejects.toThrow("目录已变化");
+          expect(await readFile(scenario === "late child" ? join(folder, "late.md") : folder, "utf8")).toBe("keep");
+        } else if (scenario === "cancelled" || scenario === "permission error") {
+          await expect(result).rejects.toThrow(scenario === "cancelled" ? "同步已停止" : "denied");
+        } else {
+          await result;
+        }
+        const retained = scenario !== "empty" && scenario !== "mobile";
+        expect(await adapter.exists("notes")).toBe(retained);
+        expect(Boolean(database.getBase("notes"))).toBe(retained);
+        if (Platform.isDesktopApp) expect(remove).not.toHaveBeenCalled();
+        else expect(remove).toHaveBeenCalledWith("notes", false);
+      } finally { database.close(); }
+    });
+
   it("repairs cache type mismatches on disk and handles EISDIR from nonrecursive directory removal", async () => {
     vi.spyOn(console, "warn").mockImplementation(() => {});
     const { root, adapter } = await fixture();

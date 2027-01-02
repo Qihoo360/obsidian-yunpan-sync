@@ -102,6 +102,30 @@ function directoryPage(value: unknown): { nodes: RawNode[]; hasNext?: boolean; t
   throw new Error("云端目录响应不完整，保留上次索引并停止同步");
 }
 
+function listedNode(raw: RawNode, directory: { path: string; nid?: string }, seen: Set<string>): RemoteNode {
+  const nid = String(raw.nid ?? "");
+  let name = String(raw.name ?? raw.fname ?? "");
+  const isDir = raw.is_dir === true || Number(raw.is_dir ?? raw.type) === 1;
+  // File.getList can return either basenames or absolute cloud paths.
+  if (isDir) name = name.replace(/\/$/, "");
+  if (name.startsWith("/")) {
+    if (!name.toLowerCase().startsWith(directory.path.toLowerCase())) throw new Error("云端目录返回了绑定范围外的路径");
+    name = name.slice(directory.path.length);
+  }
+  if (!nid || seen.has(nid) || !name || name === "." || name === ".." || /[\/\\\x00-\x1f]/.test(name)) {
+    throw new Error("云端目录包含重复节点或不安全路径，保留上次索引");
+  }
+  if (directory.nid && raw.pid !== undefined && String(raw.pid) !== directory.nid) throw new Error("云端目录父节点发生变化，请重试");
+  if (raw.is_dir === undefined && raw.type === undefined) throw new Error("云端文件类型缺失，保留上次索引");
+  if (isDeletedNode(raw)) throw new Error("云端目录包含已删除节点，请重试");
+  seen.add(nid);
+  const path = `${directory.path}${name}`;
+  return { nid, pid: String(raw.pid ?? directory.nid ?? "0"), path, name, isDir,
+    version: nodeVersion(raw), hash: raw.fhash ?? raw.hash ?? raw.file_hash,
+    size: isDir ? 0 : fileSize(raw.fsize ?? raw.size ?? raw.count_size),
+    mtime: finiteNumber(raw.fmtime ?? raw.modify_time ?? raw.mtime), status: 0 };
+}
+
 async function resolveNodes(raw: RawNode[], work: WorkScheduler): Promise<RemoteNode[]> {
   const byId = new Map<string, RawNode>();
   for (const node of raw) {
@@ -210,6 +234,9 @@ async function applyNodeChanges(initial: Map<string, RawNode>, changes: RawNode[
 }
 
 export class RemoteIndexer {
+  /** A contradictory total cannot prove that a missing child was deleted. */
+  readonly uncertainDirectories = new Set<string>();
+  readonly retainedNodes = new Set<string>();
   readonly failures: Array<{ path: string; nid?: string; error: Error }> = [];
   private readonly work: WorkScheduler;
   private fetched = 0;
@@ -308,7 +335,53 @@ export class RemoteIndexer {
     }
   }
 
-  private async directoryVersion(): Promise<string> {
+  /** Read a single live directory for a mutation guard. Do not publish a
+   * partially refreshed index or share responses across successive writes. */
+  private readonly activeListings = new Map<string, Promise<Map<string, RemoteNode> | undefined>>();
+
+  async currentChildren(path: string): Promise<Map<string, RemoteNode> | undefined> {
+    const active = this.activeListings.get(path);
+    if (active) return active;
+    const listing = this.readCurrentChildren(path);
+    this.activeListings.set(path, listing);
+    try { return await listing; }
+    finally { this.activeListings.delete(path); }
+  }
+
+  private async readCurrentChildren(path: string): Promise<Map<string, RemoteNode> | undefined> {
+    const children = new Map<string, RemoteNode>();
+    const seen = new Set<string>();
+    let total: number | undefined;
+    for (let page = 1; ; page++) {
+      this.options.check?.();
+      let response: unknown;
+      try {
+        response = await this.work.waitFor(() => this.api.call("File.getList", {
+          path, page, page_size: this.pageSize, field: "file_name", order: "asc", thumb: 0, download_ext: 0,
+        }));
+      } catch (error) {
+        if (error instanceof OpenApiError && error.errno === 3008) return undefined;
+        throw error;
+      }
+      this.options.check?.();
+      const result = directoryPage(response);
+      if (total !== undefined && total !== result.total) return undefined;
+      total = result.total;
+      for (const raw of result.nodes) {
+        await this.work.step();
+        const node = listedNode(raw, { path }, seen);
+        const key = node.name.normalize("NFC").toLocaleLowerCase("en-US");
+        if (children.has(key)) return undefined;
+        children.set(key, node);
+      }
+      if (!(result.hasNext ?? (total !== undefined && children.size < total))) {
+        return total !== undefined && total !== children.size ? undefined : children;
+      }
+      if (!result.nodes.length) return undefined;
+    }
+  }
+
+  async directoryVersion(): Promise<string> {
     const response = await this.call<{ ver?: string | number }>("User.getVersion", { type: 0 });
     const version = String(response.ver ?? "");
     if (!/^\d+$/.test(version)) throw new Error("无法确认云端目录版本，请稍后重试");
@@ -325,7 +398,8 @@ export class RemoteIndexer {
       this.failures.length = 0;
       this.fetched = 0;
       const nodes: RemoteNode[] = [];
-      let countMismatch = false;
+      this.uncertainDirectories.clear();
+      this.retainedNodes.clear();
       const seen = new Set<string>();
       const directories: Array<{ path: string; nid?: string }> = [{ path: root }];
       let rootExists = true;
@@ -361,31 +435,13 @@ export class RemoteIndexer {
             throw error;
           }
           const result = directoryPage(response);
-          if (total !== undefined && result.total !== total) countMismatch = true;
+          if (total !== undefined && result.total !== total) this.uncertainDirectories.add(directory.path.toLowerCase());
           total = result.total;
           for (const raw of result.nodes) {
             await this.work.step();
-            const nid = String(raw.nid ?? "");
-            let name = String(raw.name ?? raw.fname ?? "");
-            const isDir = raw.is_dir === true || Number(raw.is_dir ?? raw.type) === 1;
-            // File.getList can return either basenames or absolute cloud paths.
-            if (isDir) name = name.replace(/\/$/, "");
-            if (name.startsWith("/")) {
-              if (!name.toLowerCase().startsWith(directory.path.toLowerCase())) throw new Error("云端目录返回了绑定范围外的路径");
-              name = name.slice(directory.path.length);
-            }
-            if (!nid || seen.has(nid) || !name || name === "." || name === ".." || /[\/\\\x00-\x1f]/.test(name)) {
-              throw new Error("云端目录包含重复节点或不安全路径，保留上次索引");
-            }
-            if (directory.nid && raw.pid !== undefined && String(raw.pid) !== directory.nid) throw new Error("云端目录父节点发生变化，请重试");
-            if (raw.is_dir === undefined && raw.type === undefined) throw new Error("云端文件类型缺失，保留上次索引");
-            if (isDeletedNode(raw)) throw new Error("云端目录包含已删除节点，请重试");
-            seen.add(nid);
-            const path = `${directory.path}${name}`;
-            nodes.push({ nid, pid: String(raw.pid ?? directory.nid ?? "0"), path, name, isDir,
-              version: nodeVersion(raw), hash: raw.fhash ?? raw.hash ?? raw.file_hash,
-              size: isDir ? 0 : fileSize(raw.fsize ?? raw.size ?? raw.count_size),
-              mtime: finiteNumber(raw.fmtime ?? raw.modify_time ?? raw.mtime), status: 0 });
+            const node = listedNode(raw, directory, seen);
+            const { nid, name, isDir, path } = node;
+            nodes.push(node);
             if (isDir) {
               try {
                 validateWindowsPathSegment(name);
@@ -400,12 +456,12 @@ export class RemoteIndexer {
           this.fetched += result.nodes.length;
           this.options.progress?.("remote-process", this.fetched);
           await this.work.step(true);
-          if (total !== undefined && count > total) countMismatch = true;
+          if (total !== undefined && count > total) this.uncertainDirectories.add(directory.path.toLowerCase());
           // Explicit page boundaries take precedence over an advisory total. A
           // server-side page-size cap must not make a short page look complete.
           const hasNext = result.hasNext ?? (result.nodes.length > 0 && total !== undefined && count < total);
           if (!hasNext) {
-            if (total !== undefined && count !== total) countMismatch = true;
+            if (total !== undefined && count !== total) this.uncertainDirectories.add(directory.path.toLowerCase());
             break;
           }
           if (result.nodes.length === 0) throw new Error("云端目录分页没有前进，保留上次索引");
@@ -414,7 +470,7 @@ export class RemoteIndexer {
       const latestVersion = await this.directoryVersion();
       // Retry the complete scoped listing, never combine pages from different
       // scans. Persistent total discrepancies alone do not invalidate API data.
-      if (countMismatch && countRetries < DIRECTORY_COUNT_RETRIES) {
+      if (this.uncertainDirectories.size && countRetries < DIRECTORY_COUNT_RETRIES) {
         countRetries++;
         previousListingSignature = undefined;
         version = latestVersion;
@@ -433,7 +489,8 @@ export class RemoteIndexer {
         // even while the account version advances.
         version = latestVersion;
       }
-      if (this.failures.length) {
+      if (this.failures.length || this.uncertainDirectories.size) {
+        const currentPaths = new Set(nodes.map(node => node.path.toLowerCase()));
         const ids = new Set(nodes.map(node => node.nid));
         const blocked = new Set(this.failures.map(failure => failure.nid).filter((nid): nid is string => Boolean(nid)));
         const previous = this.database.getRemoteNodes();
@@ -447,8 +504,12 @@ export class RemoteIndexer {
         }
         for await (const batch of this.database.remoteNodeBatches(root)) {
           for (const old of batch) {
-            if (!ids.has(old.nid) && (blocked.has(old.nid) || this.failures.some(failure =>
-              old.path.toLowerCase().startsWith(`${failure.path.toLowerCase()}/`)))) {
+            if (ids.has(old.nid) || currentPaths.has(old.path.toLowerCase())) continue;
+            if (this.listingUncertain(old.path)) {
+              this.retainedNodes.add(old.nid);
+              nodes.push(old); ids.add(old.nid);
+            } else if (blocked.has(old.nid) || this.failures.some(failure =>
+              old.path.toLowerCase().startsWith(`${failure.path.toLowerCase()}/`))) {
               nodes.push(old); ids.add(old.nid);
             }
           }
@@ -456,10 +517,19 @@ export class RemoteIndexer {
         }
       }
       await this.publish(nodes, { accountKey: this.accountKey, bgsp: directorySnapshotScope(root),
-        gsp: `${rootExists ? "exists" : "missing"}:${version}`, remoteVersion: Number(version), snapshotComplete: this.failures.length === 0 });
+        gsp: `${rootExists ? "exists" : "missing"}:${version}`, remoteVersion: Number(version), snapshotComplete: !this.failures.length && !this.uncertainDirectories.size });
       return;
     }
     throw new Error("云端文件仍在变化，本轮保留上次完整索引，请稍后重试");
+  }
+
+  listingUncertain(absolutePath: string): boolean {
+    if (!this.uncertainDirectories.size) return false;
+    const path = absolutePath.toLowerCase();
+    for (let i = path.indexOf("/"); i !== -1; i = path.indexOf("/", i + 1)) {
+      if (this.uncertainDirectories.has(path.slice(0, i + 1))) return true;
+    }
+    return false;
   }
 
   private async fetchIncrementPages(initialGsp: string): Promise<{ nodes: RawNode[]; gsp: string; version?: string | number }> {

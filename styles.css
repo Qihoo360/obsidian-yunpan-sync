@@ -1359,7 +1359,7 @@ body .yunpan-sync-modal-footer button[hidden] {
 
 .yunpan-sync-task-row {
   display: grid;
-  grid-template-columns: 28px 76px minmax(120px, 1fr) minmax(160px, 1.35fr);
+  grid-template-columns: 28px minmax(116px, 9em) minmax(120px, 1fr) minmax(160px, 1.35fr);
   min-width: 640px;
   align-items: start;
   gap: 10px;
@@ -1384,6 +1384,7 @@ body .yunpan-sync-modal-footer button[hidden] {
   white-space: nowrap;
 }
 
+.yunpan-sync-task-action,
 .yunpan-sync-task-path,
 .yunpan-sync-task-remote {
   min-width: 0;
@@ -1392,6 +1393,26 @@ body .yunpan-sync-modal-footer button[hidden] {
 
 .yunpan-sync-task-remote {
   color: var(--text-muted);
+}
+
+@media (max-width: 680px) {
+  .yunpan-sync-task-row {
+    min-width: 0;
+    grid-template-columns: 24px minmax(0, 1fr);
+    gap: 4px 8px;
+    padding: 8px 10px;
+  }
+
+  .yunpan-sync-task-header span:not(:first-of-type) { display: none; }
+  .yunpan-sync-task-action { font-weight: var(--font-semibold); }
+  .yunpan-sync-task-path,
+  .yunpan-sync-task-remote {
+    grid-column: 2;
+    font-size: var(--font-ui-small);
+  }
+
+  .yunpan-sync-task-path::before { content: "本地  "; color: var(--text-muted); }
+  .yunpan-sync-task-remote::before { content: "云端  "; color: var(--text-muted); }
 }
 
 @media (max-width: 620px) {

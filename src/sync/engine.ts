@@ -1,6 +1,6 @@
 import { saveFailure, storageFailure } from "../storage/errors.js";
 import type { Checkpoint } from "../storage/database.js";
-import { TFile, TFolder, type TAbstractFile, type Vault } from "obsidian";
+import { Platform, TFile, TFolder, type TAbstractFile, type Vault } from "obsidian";
 import { buildConflictName, explainIgnoredPath, explainFilterIgnoredPath, joinRemotePath, normalizeFilterPath, normalizeVaultPath, remoteToFilterPath, remoteToVaultPath, shouldIgnorePath, mayIncludeDescendant, WindowsPathError, compilePathFilter, validateWindowsPathSegment,
   type PathFilterOptions } from "../domain/paths.js";
 import { planThreeWay, snapshotsEqual, type SyncSnapshot } from "../domain/planner.js";
@@ -10,14 +10,17 @@ import { SyncDatabase, type RemoteNode, type SyncTask, type ConflictMetadata } f
 import type { UploadMachine } from "../transfer/upload.js";
 import type { DownloadMachine } from "../transfer/download.js";
 import { cloudFileHashes, hashSource } from "../transfer/hashes.js";
-import { memorySource, openDesktopSource, openDesktopSink } from "../transfer/file-io.js";
+import { memorySource, openDesktopSource, openDesktopSink, removeEmptyLocalDirectory } from "../transfer/file-io.js";
 import { readLocal } from "../transfer/local-change.js";
 import { WorkScheduler, cooperativeSort, type SyncDiagnostics } from "./work-scheduler.js";
 import { StaleTaskError, TaskRunner } from "./task-runner.js";
 import { DEFAULT_REMOTE_PAGE_SIZE, RemoteIndexer, directorySnapshotScope } from "./remote-indexer.js";
+import { MobileScanCache, MobileTransferBudget } from "./mobile-io.js";
+import { RemoteVerification } from "./remote-verification.js";
+import { authorizedSelection, permitsTask, requiresExplicitReview, retrySelection, type PlannedChange } from "./task-policy.js";
 import { TransferProgressTracker, type FileTransferProgress } from "./progress.js";
 import { syncCompletionMessage } from "./outcome.js";
-import { assertSyncQuota, syncRestrictionError, type SyncQuota, type SyncRestriction } from "./quota.js";
+import { assertSyncQuota, preflightUploads, syncRestrictionError, type SyncQuota, type SyncRestriction } from "./quota.js";
 import { normalizeAccountProfile } from "../account/profile.js";
 import { fileSizeExclusion, ProtectedPaths, TaskSkippedError, type SkippedFile, type SkippedFileSource } from "./file-policy.js";
 import { DownloadCache } from "../transfer/download-cache.js";
@@ -37,6 +40,7 @@ export type ConfirmIncompatibleFiles = (files: readonly SkippedFile[], signal: A
 export type ConfirmSyncTasks = (tasks: readonly SyncTask[]) => Promise<ReadonlySet<string> | undefined>;
 
 export interface SyncRunOptions {
+  retryTaskId?: string;
   syncStrategy: SyncStrategy;
   conflictStrategy: ConflictStrategy;
 }
@@ -126,7 +130,6 @@ export class SyncEngine {
   private operationTotal = 0;
   private operationCompleted = 0;
   private warnings: string[] = [];
-  private renameRefreshUsed = false;
   private localRenameScopes: Array<{ source: string; destination: string; expires: number }> = [];
   /** Canonical paths reported by the adapter for this run. Android can expose stale TFiles after a case-only rename. */
   private localPathAliases = new Map<string, string>();
@@ -151,6 +154,12 @@ export class SyncEngine {
   private readonly checkpoint: Checkpoint;
   private runSettings?: PluginSettings;
   private cancellation?: AbortController;
+  private readonly mobileScan = new MobileScanCache();
+  private remoteVerification?: RemoteVerification;
+  private readonly replacingLocalTrees = new Map<string, Map<string, SyncSnapshot>>();
+  private readonly approvedMerges = new Map<string, string>();
+  private reserveMerge?: (id: string, growth: number) => void;
+  private readonly declinedPaths = new Map<string, SkippedFile>();
   private readonly unstablePaths = new Set<string>();
   private cloudIdentityUnavailable?: CloudIdentityUnavailableError;
 
@@ -176,7 +185,8 @@ export class SyncEngine {
   }
 
   isRunning(): boolean { return this.running; }
-  requireReconciliation(): void { this.reconcileBeforeSync = true; }
+  invalidateLocal(path?: string): void { this.mobileScan.invalidate(path); }
+  requireReconciliation(): void { this.reconcileBeforeSync = true; this.invalidateLocal(); }
   cancel(message = "同步已停止"): void {
     this.cancelled = true;
     this.stopReason = message;
@@ -206,8 +216,17 @@ export class SyncEngine {
     // scan/plan/execute pass while the caller is still waiting, so automatic
     // sync does not leave the new local content until a later timer tick.
     const changes = new Map<string, { path: string; count: number }>();
+    const retry = runOptions?.retryTaskId;
+    const failure = retry ? this.fileFailures.find(file => file.id === retry) : undefined;
+    const root = this.settings().remoteRoot;
+    const target = failure ? {
+      id: retry!,
+      path: failure.nid && pathKey(failure.path).startsWith(pathKey(root)) ? failure.path.slice(root.length) : failure.path,
+    } : retry ? this.database.listPendingTasks().find(task => task.id === retry) : undefined;
+    // An expired retry link must never turn into a full sync.
+    if (retry && !target) return false;
     for (let attempt = 0; ; attempt++) {
-      const result = await this.synchronizePass(changes, attempt, rebuild, confirmTasks, confirmFiles, runOptions);
+      const result = await this.synchronizePass(changes, attempt, rebuild, confirmTasks, confirmFiles, runOptions, target);
       if (result !== "replan") return result;
       rebuild = true;
     }
@@ -220,22 +239,32 @@ export class SyncEngine {
     confirmTasks?: ConfirmSyncTasks,
     confirmFiles?: ConfirmIncompatibleFiles,
     runOptions?: SyncRunOptions,
+    retryTarget?: Pick<SyncTask, "id" | "path">,
   ): Promise<boolean | "replan"> {
     if (this.running || this.settings().paused) return false;
     this.running = true;
     this.cancellation = new AbortController();
     this.unstablePaths.clear();
+    if (!attempt) this.declinedPaths.clear();
+    this.approvedMerges.clear();
+    this.replacingLocalTrees.clear();
     let changedPath: string | undefined;
-    const onStale = (task: SyncTask) => {
+    const onStale = (task: SyncTask): "skip" | "replan" => {
+      if (attempt >= 7) {
+        this.deferMutation(task.path, "检测期间文件发生变化，本轮已达到重新检测次数上限");
+        const { destination } = this.payload(task);
+        if (destination) this.protectedPaths.protect(destination);
+        return "skip";
+      }
       changedPath = task.path;
       const key = pathKey(task.path);
       changes.set(key, { path: task.path, count: (changes.get(key)?.count ?? 0) + 1 });
+      return "replan";
     };
     const replan = () => {
       // Keep queued tasks and their resume data until the planner has checked
       // the new state. An interrupted pass is not a successful sync.
       this.refreshForRetry = true;
-      if (attempt >= 7) throw new Error(`本地文件持续变化，已保留文件，请稍后重试：${changedPath}`);
       this.emit("compare", `文件在同步过程中发生变化，正在重新检测：${changedPath}`);
       return "replan" as const;
     };
@@ -252,9 +281,9 @@ export class SyncEngine {
     this.skippedIncompatibleRemote.clear();
     this.incompatibleChoices.clear();
     this.incompatiblePrompted = false;
-    this.completed = 0;
-    this.operationTotal = 0;
-    this.operationCompleted = 0;
+    if (!attempt) this.completed = 0;
+    this.operationTotal = this.completed;
+    this.operationCompleted = this.completed;
     this.compiledFilter = undefined;
     this.work = new WorkScheduler(() => this.throwIfCancelled());
     this.diagnostic = { startedAt: Date.now(), durationMs: 0, stages: {}, remoteNodes: 0,
@@ -267,7 +296,6 @@ export class SyncEngine {
     this.warnings = [];
     this.restriction = undefined;
     this.discardAfterPreflight.clear();
-    this.renameRefreshUsed = false;
     this.localPathAliases.clear();
     this.staleLocalCache.clear();
     this.transfers.reset();
@@ -289,6 +317,7 @@ export class SyncEngine {
       assertSyncQuota(quota, []);
       this.throwIfCancelled();
       rebuild ||= this.refreshForRetry;
+      if (rebuild || this.reconcileBeforeSync) this.invalidateLocal();
       if (!rebuild) await this.bindKnownRenameIdentities();
       this.emit("remote-index", "正在检查云端文件变化…");
       const indexer = new RemoteIndexer(this.api, this.database, this.accountKey, DEFAULT_REMOTE_PAGE_SIZE, {
@@ -298,6 +327,7 @@ export class SyncEngine {
           this.progress(stage, `正在获取云端文件信息…${count > 0 ? `（已读取 ${count.toLocaleString("en-US")} 项）` : ""}`);
         },
       });
+      this.remoteVerification = new RemoteVerification(indexer, this.database, this.runSettings.remoteRoot);
       if (rebuild || this.reconcileBeforeSync) {
         await indexer.rebuild();
       } else await indexer.update();
@@ -307,6 +337,10 @@ export class SyncEngine {
       this.skippedIncompatibleRemote.clear();
       this.protectedPaths = new ProtectedPaths();
       this.protectedNids.clear();
+      const held = new Set(this.database.pendingReview());
+      if (!confirmTasks) {
+        for (const path of held) this.skipPath(path, "上次未确认此操作，请手动同步并确认");
+      }
       for (const { path, count } of changes.values()) if (count >= 2) this.protectUnstable(path);
       for (const failure of indexer.failures) this.recordFileFailure(failure.path, failure.error, "远端目录暂不可同步", failure.nid);
       if (indexer.failures.length) {
@@ -319,72 +353,113 @@ export class SyncEngine {
           }
         }
       }
+      const allowedIds: string[] = [];
       const structural = new TaskRunner(this.database, {
         "local-rename": (task) => this.executeChecked(task, () => this.renameLocal(task)),
         rename: (task) => this.executeChecked(task, () => this.renameRemote(task)),
         move: (task) => this.executeChecked(task, () => this.moveRemote(task)),
-      }, { ...this.retryOptions, kinds: ["local-rename", "rename", "move"], waitForRetries: true,
+      }, { ...this.retryOptions, kinds: ["local-rename", "rename", "move"], taskIds: allowedIds, waitForRetries: true,
         onRetryWait: () => this.emit("retry-wait", "正在等待结构任务重试"),
         checkpoint: this.checkpoint, shouldCancel: () => this.cancelled,
-        onTaskSettled: () => this.reportTaskSettled(),
+        onTaskSettled: (task, outcome) => this.reportTaskSettled(task, outcome),
         onStale,
         onCloudUnavailable: (_task, error) => { this.cloudIdentityUnavailable = error; } });
-      let appliedChanges = 0;
       this.emit("compare", "正在检查需要同步的文件…");
-      await this.planTasks();
+      const beforePlan = this.database.listPendingTasks();
+      const prior = new Set(beforePlan.map(task => task.id));
+      const commitBaselines = await this.planTasks(indexer, confirmTasks && !retryTarget ? held : undefined);
       if (this.reconcileBeforeSync && !indexer.failures.length && !this.fileFailures.length && !this.unstablePaths.size) {
         this.database.clearReconciliation();
         this.reconcileBeforeSync = false;
       }
       await this.confirmIncompatibleFiles(confirmFiles);
       this.pendingValidationFailures = [];
-      const planned = this.pendingPlanTasks();
+      const pending = this.pendingPlanTasks();
       const initialConfirmation = this.needsInitialConfirmation();
+      const planned = retryTarget && !initialConfirmation ? retrySelection(pending, retryTarget) : pending;
       let selectedTasks = planned;
       if (confirmTasks && (planned.length > 0 || initialConfirmation)) {
         const selected = await confirmTasks(planned);
         this.throwIfCancelled();
-        if (!selected || (planned.length > 0 && selected.size === 0)) throw new SyncCancelledError();
-        selectedTasks = planned.filter((task) => selected.has(task.id));
-        selectedTasks = selectedTasks.filter(task => {
-          const parent = (task.payload as { derivedFrom?: string }).derivedFrom;
-          return !parent || selected.has(parent);
+        const accepted = selected ? authorizedSelection(planned, selected) : new Set<string>();
+        selectedTasks = planned.filter(task => accepted.has(task.id));
+        this.database.transaction(() => {
+          for (const task of planned) {
+            const approved = accepted.has(task.id);
+            const key = pathKey(task.path);
+            if (!approved) {
+              const change = task.payload as PlannedChange;
+              // Generated conflict copies have no independent lifetime. Hold
+              // the original path instead of a new timestamped name each run.
+              if (!change.derivedFrom && requiresExplicitReview(task)) this.database.setReviewRequired(task.path, true);
+              if (selected && !change.derivedFrom) this.declinedPaths.set(key, { path: task.path, source: "both", reason: "本次未勾选此操作或其关联任务" });
+            } else this.declinedPaths.delete(key);
+          }
         });
+        if (!selected || (planned.length && !selected.size)) throw new SyncCancelledError();
       }
+      if (initialConfirmation && !confirmTasks && planned.length > 0) throw new Error("首次同步需要用户确认");
       selectedTasks = await this.checkQuota(quota, selectedTasks);
-      this.operationTotal = selectedTasks.length;
-      this.operationCompleted = 0;
-      const selectedIds = new Set(selectedTasks.map(task => task.id));
-      this.database.removeTasks([...this.discardAfterPreflight,
-        ...planned.filter(task => !selectedIds.has(task.id)).map(task => task.id)]);
+      const changed = await this.remoteVerification.changedMissingPaths(selectedTasks, this.database.getCursor(this.accountKey)?.gsp);
+      if (changed.length) {
+        for (const path of changed) this.deferMutation(path, "云端路径在检测后发生变化");
+        selectedTasks = selectedTasks.filter(task => !this.taskProtected(task));
+      }
+      selectedTasks = await this.validateLocalDeletions(selectedTasks);
+      for (const task of selectedTasks) {
+        const change = task.payload as PlannedChange;
+        if (task.kind === "upload" && change.derivedFrom && change.mergeTarget) this.approvedMerges.set(change.derivedFrom, task.id);
+      }
+      this.throwIfCancelled();
+      await commitBaselines();
+      this.operationTotal = this.completed + selectedTasks.length;
+      this.operationCompleted = this.completed;
+      for (const task of selectedTasks) allowedIds.push(task.id);
+      const selectedIds = new Set(allowedIds);
+      const plannedIds = new Set(planned.map(task => task.id));
+      const remove = new Set(this.discardAfterPreflight);
+      for (const task of pending) {
+        if (selectedIds.has(task.id)) continue;
+        // A narrowed retry must leave unrelated failures and resumable IDs
+        // untouched. Brand new, unselected plans can be regenerated later.
+        if (prior.has(task.id) && (!plannedIds.has(task.id) || task.state !== "queued" ||
+          this.database.downloadState(task.id) || this.database.getTransferSession(task.id))) continue;
+        remove.add(task.id);
+      }
+      if (retryTarget && !initialConfirmation) {
+        // A temporary one-way policy can discard intents from the other
+        // direction. Only retire obsolete plans that belong to this retry.
+        const retryIds = new Set(retrySelection(beforePlan, retryTarget).map(task => task.id));
+        for (const id of prior) if (!retryIds.has(id) && !plannedIds.has(id)) remove.delete(id);
+      }
+      this.database.removeTasks([...remove]);
       this.discardAfterPreflight.clear();
       // Explicit automatic repair revalidates retained failures through the same plan and quota checks.
       // Keep task IDs/payloads (including a partially completed move) instead of deleting the history.
       if (rebuild && attempt === 0) for (const task of selectedTasks) this.database.retryTask(task.id);
-      await this.checkpoint();
+      if (selectedTasks.length) await this.checkpoint();
       if (this.needsInitialConfirmation()) {
-        if (!confirmTasks && planned.length > 0) throw new Error("首次同步需要用户确认");
         this.database.confirmBinding(this.accountKey);
         await this.checkpoint();
       }
-      appliedChanges += await structural.drain();
+      await structural.drain();
       this.throwIfCancelled();
       if (changedPath) return replan();
-      const blockedStructure = this.database.listPendingTasks().filter(task => ["local-rename", "rename", "move"].includes(task.kind));
+      const blockedStructure = this.database.listPendingTasks().filter(task => selectedIds.has(task.id) && ["local-rename", "rename", "move"].includes(task.kind));
       if (blockedStructure.length) throw new Error(blockedStructure.find(task => task.lastError)?.lastError ?? `${blockedStructure.length} sync tasks failed`);
-      appliedChanges += await this.ensureRemoteRoot();
-      await this.queueTransferProgress();
+      this.completed += await this.ensureRemoteRoot();
+      await this.queueTransferProgress(selectedIds);
       this.emit("transfer", "正在执行同步任务");
       // Local directories, deletions and directory conflicts are structural work.
-      const localStructure = this.database.listTransferTasks().filter(task => task.kind === "download" &&
+      const localStructure = selectedTasks.filter(task => task.kind === "download" &&
         (this.payload(task).remote?.kind === "directory" || this.payload(task).remoteDeleted ||
           (this.payload(task).conflict && this.payload(task).local?.kind === "directory"))).map(task => task.id);
-      appliedChanges += await new TaskRunner(this.database, {
+      await new TaskRunner(this.database, {
         download: task => this.executeChecked(task, () => this.download(task)),
       }, { ...this.retryOptions, kinds: ["download"], taskIds: localStructure, dependencies: true, waitForRetries: true,
         onRetryWait: () => this.emit("retry-wait", "正在等待目录任务重试"),
         checkpoint: this.checkpoint, shouldCancel: () => this.cancelled,
-        onTaskSettled: () => this.reportTaskSettled(),
+        onTaskSettled: (task, outcome) => this.reportTaskSettled(task, outcome),
         onStale,
         onCloudUnavailable: (_task, error) => { this.cloudIdentityUnavailable = error; } }).drain();
       this.throwIfCancelled();
@@ -392,19 +467,26 @@ export class SyncEngine {
       const preparation = new TaskRunner(this.database, {
         mkdir: (task) => this.executeChecked(task, () => this.createRemoteDirectory(task)),
         recycle: (task) => this.executeChecked(task, () => this.recycleRemote(task)),
-      }, { ...this.retryOptions, kinds: ["mkdir", "recycle"], dependencies: true, waitForRetries: true,
+      }, { ...this.retryOptions, kinds: ["mkdir", "recycle"], taskIds: allowedIds, dependencies: true, waitForRetries: true,
         onRetryWait: () => this.emit("retry-wait", "请求暂未成功，正在等待自动重试"),
         checkpoint: this.checkpoint, shouldCancel: () => this.cancelled,
-        onTaskSettled: () => this.reportTaskSettled(),
+        onTaskSettled: (task, outcome) => this.reportTaskSettled(task, outcome),
         onStale,
         onCloudUnavailable: (_task, error) => { this.cloudIdentityUnavailable = error; } });
-      appliedChanges += await preparation.drain();
+      await preparation.drain();
       this.throwIfCancelled();
       if (changedPath) return replan();
+      const budget = Platform.isMobileApp ? new MobileTransferBudget() : undefined;
+      const transfer = (task: SyncTask, execute: () => Promise<void>) => {
+        const payload = this.payload(task);
+        const size = task.kind === "upload" ? payload.local?.size ?? Infinity
+          : Math.max(payload.remote?.size ?? Infinity, payload.local?.size ?? 0);
+        return budget ? budget.run(size, () => this.executeChecked(task, execute)) : this.executeChecked(task, execute);
+      };
       const runner = new TaskRunner(this.database, {
-        upload: (task) => this.executeChecked(task, () => this.upload(task)),
-        download: (task, checkpoint) => this.executeChecked(task, () => this.download(task, checkpoint)),
-      }, { ...this.retryOptions, kinds: ["upload", "download"], dependencies: true, waitForRetries: true,
+        upload: (task) => transfer(task, () => this.upload(task)),
+        download: (task, checkpoint) => transfer(task, () => this.download(task, checkpoint)),
+      }, { ...this.retryOptions, kinds: ["upload", "download"], taskIds: allowedIds, dependencies: true, waitForRetries: true,
         onRetryWait: () => this.emit("retry-wait", "正在等待重试，其他文件将继续同步"),
         concurrency: 5, checkpoint: this.checkpoint, signal: this.cancellation.signal,
         batchDownload: task => {
@@ -412,23 +494,31 @@ export class SyncEngine {
           return selectedTasks.length >= 5 && payload.remote?.kind === "file" &&
             !payload.conflict && !payload.remoteDeleted && !payload.derivedFrom;
         },
-        onTaskSettled: () => this.reportTaskSettled(),
+        onTaskSettled: (task, outcome) => this.reportTaskSettled(task, outcome),
         onStale,
         onCloudUnavailable: (_task, error) => { this.cloudIdentityUnavailable = error; } });
-      appliedChanges += await runner.drain();
+      await runner.drain();
       this.throwIfCancelled();
       if (changedPath) return replan();
-      this.database.failBlockedTasks();
+      this.database.failBlockedTasks(allowedIds);
       for (const task of this.database.listFailedTasks()) if (task.state === "failed") this.transfers.fail(task.id, task.lastError ?? "同步失败");
-      runner.assertSettled();
-      this.completed = appliedChanges;
+      runner.assertSettled(selectedIds);
+      if (confirmTasks && held.size) this.database.transaction(() => {
+        for (const task of selectedTasks) {
+          if (held.has(pathKey(task.path)) && !this.protectedPaths.has(task.path, true)) {
+            this.database.setReviewRequired(task.path, false);
+          }
+        }
+      });
+      this.operationTotal = this.operationCompleted;
       if (this.fileFailures.length > 0) {
         this.lastError = `${this.fileFailureCount()} sync files failed`;
         this.emit("error", this.lastError);
         return false;
       }
-      completion = syncCompletionMessage(appliedChanges, this.unstablePaths.size +
-        [...this.incompatibleChoices.values()].filter(choice => choice === "skip").length);
+      const omitted = this.visibleSkippedFiles();
+      const excluded = omitted.filter(file => file.excludedByRule).length;
+      completion = syncCompletionMessage(this.completed, omitted.length - excluded, excluded);
       return true;
     } catch (error) {
       const failure = storageFailure(error);
@@ -478,6 +568,9 @@ export class SyncEngine {
         this.running = false;
         this.cancellation = undefined;
         this.runSettings = undefined;
+        this.remoteVerification = undefined;
+        this.reserveMerge = undefined;
+        this.replacingLocalTrees.clear();
         for (const resolve of this.idleWaiters.splice(0)) resolve();
       }
     }
@@ -498,10 +591,14 @@ export class SyncEngine {
     if (this.diagnostic) {
       this.diagnostic.durationMs = Date.now() - this.diagnostic.startedAt;
       this.diagnostic.longestBatchMs = this.work.longestBatchMs;
-      this.database.saveDiagnostics(this.diagnostic);
     }
     const success = completion ? Date.now() : undefined;
-    if (success !== undefined) this.database.setLastSuccessfulSync(success);
+    if (this.diagnostic && success !== undefined && !this.completed && Platform.isMobileApp) {
+      this.database.recordScanSummary({ at: success, diagnostics: this.diagnostic });
+    } else {
+      if (this.diagnostic) this.database.saveDiagnostics(this.diagnostic);
+      if (success !== undefined) this.database.setLastSuccessfulSync(success);
+    }
     try { await this.checkpoint(); }
     catch (error) {
       if (success !== undefined && storageFailure(error)?.kind !== "corrupt") {
@@ -603,7 +700,7 @@ export class SyncEngine {
         this.discardAfterPreflight.add(task.id);
       }
     }
-    assertSyncQuota(quota, current);
+    this.reserveMerge = preflightUploads(quota, current);
     return tasks.filter(task => !this.discardAfterPreflight.has(task.id));
   }
 
@@ -638,6 +735,8 @@ export class SyncEngine {
   resumePendingRetries(): number { return this.database.makeRetryTasksRunnable(); }
 
   recordRename(source: string, destination: string): void {
+    this.invalidateLocal(source);
+    this.invalidateLocal(destination);
     const normalizedSource = normalizeVaultPath(source);
     const normalizedDestination = normalizeVaultPath(destination);
     this.localRenameScopes = this.localRenameScopes.filter(scope => scope.expires > Date.now());
@@ -690,7 +789,8 @@ export class SyncEngine {
     }
   }
 
-  private async reconcileLocalRenames(): Promise<void> {
+  private async reconcileLocalRenames(remote: Map<string, PathSnapshot>, base: Map<string, PathSnapshot>,
+    pendingBases: Array<() => void>): Promise<void> {
     await this.bindKnownRenameIdentities();
     await this.retireCoveredRenames();
     const ordered = await cooperativeSort(this.pendingPlanTasks(),
@@ -698,8 +798,25 @@ export class SyncEngine {
     for (const task of ordered) {
       if (this.discardAfterPreflight.has(task.id) || this.taskProtected(task)) continue;
       if (task.kind !== "rename" && task.kind !== "move") continue;
-      const resolution = await this.renameResolution(task);
+      if (this.direction === "send-only") {
+        const { destination, intermediatePath } = task.payload as RemoteRenamePayload;
+        const target = remote.get(pathKey(destination));
+        const source = remote.get(pathKey(task.path));
+        const resumed = intermediatePath && remote.get(pathKey(intermediatePath))?.snapshot.nid === task.nid;
+        if (!resumed && (!source || (task.nid && source.snapshot.nid !== task.nid) ||
+          (target && target !== source) || !await this.localTreeMatchesBase(task.path, remote, base))) {
+          this.skipPath(task.path, "云端已独立变更，暂不应用本地改名");
+          this.skipPath(destination, "本地改名与云端变更冲突");
+          this.discardAfterPreflight.add(task.id);
+          continue;
+        }
+      }
+      const resolution = await this.renameResolution(task, remote, base, pendingBases);
       if (resolution === "execute") continue;
+      if (resolution && !permitsTask(this.direction, resolution)) {
+        this.discardAfterPreflight.add(task.id);
+        continue;
+      }
       if (resolution) {
         this.database.replacePendingTask(task.id, resolution);
         if ((resolution.payload as LocalRenamePayload).local?.kind === "directory") await this.retireCoveredRenames();
@@ -742,10 +859,10 @@ export class SyncEngine {
     }
   }
 
-  private async renameResolution(task: SyncTask): Promise<SyncTask | "execute" | undefined> {
+  private async renameResolution(task: SyncTask, remote: Map<string, PathSnapshot>, bases: Map<string, PathSnapshot>,
+    pendingBases: Array<() => void>): Promise<SyncTask | "execute" | undefined> {
     const payload = task.payload as RemoteRenamePayload;
     const destination = normalizeVaultPath(payload.destination);
-    const remote = await this.remoteMap();
     const source = remote.get(pathKey(task.path));
     const base = payload.base ?? this.database.getBase(task.path);
     const nid = task.nid ?? payload.base?.nid ?? base?.nid;
@@ -769,8 +886,11 @@ export class SyncEngine {
     const typeConflict = (base && base.kind !== current.snapshot.kind) || (localKind && localKind !== current.snapshot.kind);
     if (!typeConflict && (current.path === task.path || current.path === payload.intermediatePath)) return "execute";
     if (!typeConflict && current.path === destination) {
-      this.database.moveBase(task.path, destination);
-      if (base) this.database.putBase(destination, { ...base, nid: current.snapshot.nid });
+      await this.relocateSnapshotTree(bases, task.path, destination);
+      pendingBases.push(() => {
+        this.database.moveBase(task.path, destination);
+        if (base) this.database.putBase(destination, { ...base, nid: current.snapshot.nid });
+      });
       return undefined;
     }
     const local = await this.scanLocal();
@@ -784,6 +904,17 @@ export class SyncEngine {
         local: localEntry.snapshot, remote: current.snapshot, conflict: true } satisfies LocalRenamePayload };
   }
 
+  private visibleSkippedFiles(): SkippedFile[] {
+    const incompatible = new Set([...this.skippedIncompatibleRemote.values()].map(file => pathKey(file.path)));
+    const files = this.protectedPaths.entries().filter(file =>
+      !incompatible.has(pathKey(file.path)) || this.incompatibleChoices.get(pathKey(file.path)) === "skip");
+    if (this.declinedPaths.size) {
+      const keys = new Set(files.map(file => pathKey(file.path)));
+      for (const [key, file] of this.declinedPaths) if (!keys.has(key)) files.push(file);
+    }
+    return files;
+  }
+
   private emit(phase: string, message: string, traceId?: string): void {
     if (["idle", "paused", "error"].includes(phase)) this.publishTransfers(true);
     if (phase !== this.stage) { this.finishStage(); this.stage = phase; this.stageStarted = performance.now(); }
@@ -793,21 +924,27 @@ export class SyncEngine {
     const displayMessage = phase === "error" && failureCount > 0 && !this.restriction ? "部分文件同步失败" : message;
     this.stageMessage = displayMessage;
     
-    const incompatiblePaths = new Set([...this.skippedIncompatibleRemote.values()].map(file => pathKey(file.path)));
     this.report({ phase, message: displayMessage, queued: counts.queued, failed: failureCount, completed: this.completed,
       operationTotal: this.operationTotal, operationCompleted: this.operationCompleted,
       conflicts: this.database.unresolvedConflictCount(), lastSuccess: this.lastSuccess, lastError: this.lastError,
       failedTasks, fileFailures: this.visibleFileFailures(), warnings: [...this.warnings], restriction: this.restriction,
-      skippedFiles: this.protectedPaths.entries().filter(file => {
-        return !incompatiblePaths.has(pathKey(file.path)) || this.incompatibleChoices.get(pathKey(file.path)) === "skip";
-      }),
+      skippedFiles: this.visibleSkippedFiles(),
       pendingFiles: this.incompatiblePrompted && phase === "confirmation" ? [...this.skippedIncompatibleRemote.values()]
         .filter(file => !this.incompatibleChoices.has(pathKey(file.path)))
         .map(file => ({ ...file, source: "remote" as const, canIgnore: true })) : [],
       diagnostics: this.diagnostic });
   }
 
-  private reportTaskSettled(): void {
+  private reportTaskSettled(task: SyncTask, outcome: "completed" | "skipped"): void {
+    if (outcome === "completed") {
+      this.completed++;
+      if (task.kind === "download") this.invalidateLocal(task.path);
+      if (task.kind === "local-rename") this.invalidateLocal();
+    }
+    else {
+      this.transfers.remove(task.id);
+      if (!this.protectedPaths.has(task.path, true)) this.skipPath(task.path, "任务条件已变化，已保留文件");
+    }
     this.operationCompleted++;
     this.emit(this.stage || "transfer", this.stageMessage || "正在执行同步任务");
   }
@@ -845,6 +982,27 @@ export class SyncEngine {
     return filter;
   }
 
+  private skipPath(path: string, reason: string): void {
+    this.protectedPaths.add(path, reason, "both");
+  }
+
+  private deferMutation(path: string, reason: string): void {
+    this.refreshForRetry = true;
+    this.skipPath(path, reason + "，已保留两端内容，请重新检测");
+  }
+
+  private async checkRemoteTarget(task: SyncTask, recursive = false): Promise<void> {
+    const { remote } = this.payload(task);
+    if (this.remoteVerification && !await this.remoteVerification.current(task.path, remote, recursive)) {
+      this.deferMutation(task.path, "云端文件的标识、版本或目录内容发生变化");
+      if (requiresExplicitReview(task)) this.database.setReviewRequired(task.path, true);
+      throw new TaskSkippedError("文件版本已变化");
+    }
+    this.throwIfCancelled();
+  }
+
+  private get direction(): SyncStrategy { return (this.runSettings ?? this.settings()).syncStrategy ?? "two-way"; }
+
   private protectUnstable(path: string): void {
     this.unstablePaths.add(pathKey(path));
     this.protectedPaths.add(path, "本地文件在同步期间持续变化，已保留两端文件，下次同步时重新检测", "local");
@@ -864,9 +1022,17 @@ export class SyncEngine {
   }
 
   private async readSnapshot(path: string, countScan = true): Promise<SyncSnapshot> {
+    const revision = this.mobileScan.revision;
     const current = await this.work.waitFor(() => this.vault.adapter.stat(path));
     if (!current || current.type !== "file") throw new StaleTaskError(`Local file disappeared while scanning: ${path}`);
     if (this.excludeSize(path, current.size, "local")) throw new TaskSkippedError("本地文件大小不在同步范围内");
+    if (Platform.isMobileApp && countScan) {
+      const cached = this.mobileScan.read(path, current);
+      if (cached) {
+        if (this.diagnostic) this.diagnostic.reusedFiles = (this.diagnostic.reusedFiles ?? 0) + 1;
+        return cached;
+      }
+    }
     // Compare against the filesystem, not Obsidian's cached TFile.stat: on mobile the cache can be a few
     // milliseconds off, which would otherwise fail every scan with "Local file changed while scanning".
     const before = { size: current.size, mtime: current.mtime };
@@ -884,6 +1050,7 @@ export class SyncEngine {
         throw new StaleTaskError(`Local file changed while scanning: ${path}`);
       }
       if (countScan && this.diagnostic) { this.diagnostic.localFiles++; this.diagnostic.localBytes += source.size; }
+      if (Platform.isMobileApp && countScan) this.mobileScan.remember(path, current, hashed.fileHash, revision);
       return { hash: hashed.fileHash, ...before, kind: "file" };
     } finally { await source.close(); }
   }
@@ -927,6 +1094,9 @@ export class SyncEngine {
       const actual = matches[0];
       resolved.set(path, actual);
       if (actual) this.localPathAliases.set(pathKey(path), actual.path);
+      else if (await this.work.waitFor(() => this.vault.adapter.stat(path))) {
+        this.skipPath(path, "本地目录列表与文件状态不一致，已暂停同步此路径");
+      }
       return actual;
     };
     for (const entry of entries) {
@@ -992,7 +1162,7 @@ export class SyncEngine {
         }
         throw error;
       }
-      if (shouldIgnorePath(path, filter) && !(kind === "directory" && mayIncludeDescendant(path, filter))) { this.protectedPaths.add(path, explainIgnoredPath(path, filter) ?? "路径过滤规则", "local"); continue; }
+      if (shouldIgnorePath(path, filter) && !(kind === "directory" && mayIncludeDescendant(path, filter))) { this.protectedPaths.exclude(path, explainIgnoredPath(path, filter) ?? "路径过滤规则", "local"); continue; }
       if (this.protectedPaths.has(path)) continue;
       if (kind === "directory") {
         result.set(pathKey(path), { path, snapshot: { size: 0, mtime: 0, kind: "directory" } });
@@ -1032,7 +1202,7 @@ export class SyncEngine {
           if (error instanceof WindowsPathError) { this.recordFileFailure(path, error, "本地路径不支持同步"); continue; }
           throw error;
         }
-        if (shouldIgnorePath(path, filter) && !mayIncludeDescendant(path, filter)) { this.protectedPaths.add(path, explainIgnoredPath(path, filter) ?? "路径过滤规则", "local"); continue; }
+        if (shouldIgnorePath(path, filter) && !mayIncludeDescendant(path, filter)) { this.protectedPaths.exclude(path, explainIgnoredPath(path, filter) ?? "路径过滤规则", "local"); continue; }
         if (this.protectedPaths.has(path)) continue;
         result.set(pathKey(path), { path, snapshot: { size: 0, mtime: 0, kind: "directory" } });
         await walk(path);
@@ -1045,7 +1215,7 @@ export class SyncEngine {
           if (error instanceof WindowsPathError) { this.recordFileFailure(path, error, "本地路径不支持同步"); continue; }
           throw error;
         }
-        if (shouldIgnorePath(path, filter)) { this.protectedPaths.add(path, explainIgnoredPath(path, filter) ?? "路径过滤规则", "local"); continue; }
+        if (shouldIgnorePath(path, filter)) { this.protectedPaths.exclude(path, explainIgnoredPath(path, filter) ?? "路径过滤规则", "local"); continue; }
         if (this.protectedPaths.has(path)) continue;
         try {
           result.set(pathKey(path), { path, snapshot: await this.localSnapshot(path) });
@@ -1099,7 +1269,7 @@ export class SyncEngine {
             try { filterPath = remoteToFilterPath(this.settings().remoteRoot, node.path); } catch { /* outside the bound root */ }
             const ignored = filterPath ? explainFilterIgnoredPath(filterPath, this.pathFilter()) : undefined;
             if (ignored) {
-              this.protectedPaths.add(filterPath ?? remotePath, ignored, "remote", node.isDir ? undefined : node.size);
+              this.protectedPaths.exclude(filterPath ?? remotePath, ignored, "remote", node.isDir ? undefined : node.size);
               this.protectedNids.add(node.nid);
               continue;
             }
@@ -1125,7 +1295,7 @@ export class SyncEngine {
         }
         if (!path) continue;
         if (shouldIgnorePath(path, this.pathFilter()) && !(node.isDir && mayIncludeDescendant(path, this.pathFilter()))) {
-          this.protectedPaths.add(path, explainIgnoredPath(path, this.pathFilter()) ?? "路径过滤规则", "remote"); this.protectedNids.add(node.nid); continue;
+          this.protectedPaths.exclude(path, explainIgnoredPath(path, this.pathFilter()) ?? "路径过滤规则", "remote"); this.protectedNids.add(node.nid); continue;
         }
         if (!node.isDir && this.excludeSize(path, node.size, "remote")) { this.protectedNids.add(node.nid); continue; }
         const key = pathKey(path);
@@ -1140,6 +1310,10 @@ export class SyncEngine {
   private async ensureRemoteRoot(force = false): Promise<number> {
     const cursor = this.database.getCursor(this.accountKey);
     if (!force && cursor?.bgsp === directorySnapshotScope(this.settings().remoteRoot) && cursor.gsp?.startsWith("exists:")) return 0;
+    if (this.direction.startsWith("receive-")) {
+      if (cursor?.gsp?.startsWith("missing:")) throw new Error("仅接收模式下无法创建云端目录，请先选择已有的云端目录");
+      return 0;
+    }
     const segments = this.settings().remoteRoot.split("/").filter(Boolean);
     let current = "";
     let created = 0;
@@ -1159,7 +1333,10 @@ export class SyncEngine {
     return created;
   }
 
-  private async planTasks(): Promise<void> {
+  private async planTasks(indexer?: RemoteIndexer, review?: ReadonlySet<string>): Promise<() => Promise<void>> {
+    // Do not hold a SQL transaction open across a modal or filesystem waits.
+    // Only publish shared history after the user and preflight accept this plan.
+    const pendingBases: Array<() => void> = [];
     this.planTaskIndex = new Map(this.database.listPendingTasks().map(task => [`${task.kind}:${pathKey(task.path)}`, task]));
     const remote = await this.remoteMap();
     const base = new Map<string, PathSnapshot>();
@@ -1169,7 +1346,7 @@ export class SyncEngine {
         if (base.has(pathKey(path))) throw new Error(`Sync baseline contains a case-insensitive path collision: ${path}`);
         base.set(pathKey(path), { path, snapshot });
         if (shouldIgnorePath(path, this.pathFilter()) && !(snapshot.kind === "directory" && mayIncludeDescendant(path, this.pathFilter()))) {
-          this.protectedPaths.add(path, explainIgnoredPath(path, this.pathFilter()) ?? "路径过滤规则", snapshot.nid ? "remote" : "local");
+          this.protectedPaths.exclude(path, explainIgnoredPath(path, this.pathFilter()) ?? "路径过滤规则", snapshot.nid ? "remote" : "local");
         } else if (snapshot.nid && this.protectedNids.has(snapshot.nid)) {
           const failure = this.fileFailures.find(item => item.nid === snapshot.nid);
           const skipped = this.skippedIncompatibleRemote.get(snapshot.nid);
@@ -1185,6 +1362,16 @@ export class SyncEngine {
       }
     }
     const local = await this.scanLocal(base.values());
+    if (indexer?.uncertainDirectories.size) {
+      for (const [key, entry] of new Map([...base, ...local, ...remote])) {
+        const current = remote.get(key);
+        const path = joinRemotePath(this.settings().remoteRoot, entry.path);
+        if ((!current && indexer.listingUncertain(path)) || indexer.retainedNodes.has(current?.snapshot.nid ?? "") ||
+          (!local.has(key) && indexer.uncertainDirectories.has(path.toLowerCase() + "/"))) {
+          this.skipPath(entry.path, "云端目录列表与总数不一致，已保留上次记录，下次同步时重新核对");
+        }
+      }
+    }
     // Protect both identities when an excluded file was renamed remotely.
     const protectedBaseNids = new Set([...base.values()].filter(entry => this.protectedPaths.has(entry.path))
       .map(entry => entry.snapshot.nid).filter(Boolean));
@@ -1196,6 +1383,10 @@ export class SyncEngine {
     }
     for (const task of this.database.listPendingTasks()) {
       await this.work.step();
+      if (!permitsTask(this.direction, task)) {
+        this.discardAfterPreflight.add(task.id);
+        continue;
+      }
       const node = task.nid ? this.database.getRemoteNode(task.nid) : undefined;
       let invalid = false;
       try {
@@ -1241,10 +1432,10 @@ export class SyncEngine {
       if (!previous || previous.path === entry.path || renamedTrees.some(root => key.startsWith(`${root}/`))) continue;
       const covered = this.pendingPlanTasks().some(task => ["rename", "move", "local-rename"].includes(task.kind) &&
         (pathKey(task.path) === key || key.startsWith(`${pathKey(task.path)}/`)));
-      if (!covered) this.recordRename(previous.path, entry.path);
+      if (!covered && !this.direction.startsWith("receive-")) this.recordRename(previous.path, entry.path);
       if (entry.snapshot.kind === "directory") renamedTrees.push(key);
     }
-    await this.reconcileLocalRenames();
+    await this.reconcileLocalRenames(remote, base, pendingBases);
     await this.retireCoveredRenames();
     for (const task of this.pendingPlanTasks()) {
       const payload = task.payload as LocalRenamePayload;
@@ -1278,24 +1469,27 @@ export class SyncEngine {
       return path ? [pathKey(path)] : [];
     }));
     const currentCursor = this.database.getCursor(this.accountKey);
-    const requeuedRecycles = this.database.requeueStaleCompletedRecycleTasks(
+    this.database.requeueStaleCompletedRecycleTasks(
       new Map([...remote].map(([key, entry]) => [key, { nid: entry.snapshot.nid ?? "", version: entry.snapshot.version }])),
       new Set(local.keys()),
       currentCursor?.remoteVersion,
+      (path, snapshot) => pendingBases.push(() => this.database.putBase(path, snapshot)),
     );
     for (const task of this.pendingPlanTasks()) {
       if (task.kind !== "recycle") continue;
       const key = pathKey(task.path);
       if (!remote.has(key)) this.discardAfterPreflight.add(task.id);
-      // Requeueing restores the deleted baseline after this round's map was
-      // loaded. Keep both views aligned so stale nodes cannot also be downloaded.
-      if (requeuedRecycles && !base.has(key)) {
-        const snapshot = this.database.getBase(task.path);
+      // A retained recycle receipt may have been requeued before a cancelled preview.
+      const receipt = task.payload as PlannedChange & { recycledAtRemoteVersion?: number };
+      if (!base.has(key) && receipt.recycledAtRemoteVersion !== undefined) {
+        const snapshot = receipt.remote ?? receipt.base;
         if (snapshot) base.set(key, { path: task.path, snapshot });
       }
     }
     const deferredBaseKeys = await this.projectStructuralTasks(local, remote, base);
-    for (const key of await this.planRemoteRenames(local, remote, base)) deferredBaseKeys.add(key);
+    if (!this.direction.startsWith("send-")) {
+      for (const key of await this.planRemoteRenames(local, remote, base)) deferredBaseKeys.add(key);
+    }
     for (const task of this.pendingPlanTasks()) {
       if ((task.kind === "upload" || task.kind === "mkdir") && !local.has(pathKey(task.path))) this.discardAfterPreflight.add(task.id);
     }
@@ -1306,8 +1500,10 @@ export class SyncEngine {
       base.has(key) && base.get(key)!.path !== entry.path && !remote.has(key)).map(([key]) => key));
     for (const [key, entry] of base) {
       await this.work.step();
-      if (entry.snapshot.kind !== "directory" || local.has(key) === remote.has(key)) continue;
-      const survivor = local.has(key) ? local : remote;
+      const localDirectory = local.get(key)?.snapshot.kind === "directory";
+      const remoteDirectory = remote.get(key)?.snapshot.kind === "directory";
+      if (entry.snapshot.kind !== "directory" || localDirectory === remoteDirectory) continue;
+      const survivor = localDirectory ? local : remote;
       if (!await this.localTreeMatchesBase(entry.path, survivor, base)) directoryDeletionConflicts.add(key);
     }
     const paths = new Set([...local.keys(), ...remote.keys(), ...base.keys()]);
@@ -1331,38 +1527,57 @@ export class SyncEngine {
         let processed = 0;
         while (offset < ordered.length && processed++ < 100 && (processed === 1 || performance.now() - started < 8)) {
           const key = ordered[offset++]!;
-          if (protectedDirectories.some(prefix => key.startsWith(prefix))) continue;
+          if (protectedDirectories.some(prefix => key.startsWith(prefix)) || this.protectedPaths.has(key)) continue;
           const localEntry = local.get(key);
           const remoteEntry = remote.get(key);
           const baseEntry = base.get(key);
           const path = localEntry?.path ?? remoteEntry?.path ?? baseEntry!.path;
-          if (recycledDirectories.some((prefix) => key.startsWith(prefix))) {
-            if (baseEntry) this.database.deleteBase(baseEntry.path);
-            continue;
-          }
+          // Only a successful parent recycle can retire its descendants' baselines.
+          if (recycledDirectories.some(prefix => key.startsWith(prefix))) continue;
           if (baseEntry && baseEntry.path !== path) {
-            this.database.deleteBase(baseEntry.path);
-            this.database.putBase(path, baseEntry.snapshot);
+            const old = baseEntry.path;
+            pendingBases.push(() => this.database.moveBase(old, path));
             baseEntry.path = path;
           }
           const restoringTree = restoredRemoteDirectories.some(prefix => key.startsWith(prefix));
-          const syncStrategy = this.runSettings?.syncStrategy ?? "two-way";
+          const syncStrategy = this.direction;
           const conflictStrategy = this.runSettings?.conflictStrategy ?? "clean-merge";
-          const decision = directoryDeletionConflicts.has(key) || renamedDeletionConflicts.has(key)
-            ? { action: "conflict" as const, reason: "Directory deletion conflicts with changes in its tree", resolution: conflictStrategy === "clean-merge" ? "clean-merge" as const : conflictStrategy }
+          const treeConflict = directoryDeletionConflicts.has(key) || renamedDeletionConflicts.has(key);
+          const strict = syncStrategy === "send-only" || syncStrategy === "receive-only";
+          let decision = treeConflict && syncStrategy === "two-way"
+            ? { action: "conflict" as const, reason: "Directory deletion conflicts with changes in its tree", resolution: conflictStrategy }
             : planThreeWay(restoringTree ? undefined : baseEntry?.snapshot, localEntry?.snapshot, remoteEntry?.snapshot,
               { syncStrategy, conflictStrategy });
-          const directionSkipsConflict = decision.action === "conflict" &&
-            ((syncStrategy === "send-only" && decision.resolution === "remote-wins") ||
-             (syncStrategy === "receive-only" && decision.resolution === "local-wins"));
-          if (directionSkipsConflict) {
-            const message = syncStrategy === "send-only" ? "仅发送策略跳过服务器优先冲突" : "仅接收策略跳过本地优先冲突";
-            if (!this.warnings.includes(message)) this.warnings.push(message);
+          if ((treeConflict && strict) || decision.preserve) {
+            this.skipPath(path, treeConflict ? "单向同步已保留有独立变更的目录或文件" : decision.reason);
             continue;
+          }
+          // A full manual comparison can establish that a declined operation
+          // no longer exists. Never clear the hold on cancellation, a filtered
+          // path, an automatic pass or an unrelated single-item retry.
+          if (review?.has(key) && (decision.action === "drop-base" ||
+            (decision.action === "none" && snapshotsEqual(localEntry?.snapshot, remoteEntry?.snapshot)))) {
+            pendingBases.push(() => this.database.setReviewRequired(path, false));
+          }
+          // Explicit winners are direct writes. They do not need a placeholder
+          // conflict-copy upload, its quota, or a write invented after review.
+          if (decision.action === "conflict" && localEntry?.snapshot.kind === "file" && remoteEntry?.snapshot.kind === "file") {
+            if (decision.resolution === "local-wins") decision = { ...decision, action: "upload" };
+            if (decision.resolution === "remote-wins") decision = { ...decision, action: "download" };
           }
           if ((decision.action === "download" || decision.action === "conflict") &&
             remoteEntry?.snapshot.kind === "directory" && localEntry?.snapshot.kind !== "directory") {
             restoredRemoteDirectories.push(`${key}/`);
+          }
+          if ((decision.action === "download" && localEntry?.snapshot.kind === "directory" && remoteEntry?.snapshot.kind === "file") ||
+            (decision.action === "upload" && remoteEntry?.snapshot.kind === "directory" && localEntry?.snapshot.kind === "file")) {
+            // The replacement owns the previous tree. Never schedule separate
+            // deletes that can remove its children before the new file is ready.
+            protectedDirectories.push(key + "/");
+            for (const pending of this.pendingPlanTasks()) {
+              if (pathKey(pending.path).startsWith(key + "/")) this.discardAfterPreflight.add(pending.id);
+            }
+            if (decision.action === "download") this.replacingLocalTrees.set(path, new Map());
           }
           const nextKind = decision.action === "upload" ? localEntry?.snapshot.kind === "directory" ? "mkdir" : "upload"
             : decision.action === "delete-remote" ? "recycle"
@@ -1372,7 +1587,11 @@ export class SyncEngine {
             if (pending && kind !== nextKind) this.discardAfterPreflight.add(pending.id);
           }
           const id = crypto.randomUUID();
-          const payload = { local: localEntry?.snapshot, sourcePath: localEntry?.sourcePath,
+          const mayMerge = decision.action === "conflict" && localEntry?.snapshot.kind === "file" &&
+            remoteEntry?.snapshot.kind === "file" && Boolean(baseEntry?.snapshot.hash) &&
+            mayStoreMergeBase(path, Math.max(localEntry.snapshot.size, remoteEntry.snapshot.size)) &&
+            this.database.hasBaseContent(path, baseEntry!.snapshot.hash!);
+          const payload = { local: localEntry?.snapshot, sourcePath: localEntry?.sourcePath, ...(mayMerge ? { mayMerge } : {}),
             derivedFrom: localEntry?.derivedFrom,
             remote: remoteEntry?.snapshot, base: baseEntry?.snapshot,
             resolution: decision.resolution, syncStrategy, conflictStrategy,
@@ -1397,12 +1616,15 @@ export class SyncEngine {
               }
             }
           }
-          else if (decision.action === "drop-base") this.database.deleteBase(path);
+          else if (decision.action === "drop-base") pendingBases.push(() => this.database.deleteBase(path));
           else if (decision.action === "none" && remoteEntry && !deferredBaseKeys.has(key)) {
-            const ignoredRemote = syncStrategy === "send-only" && decision.reason.includes("Remote-only");
-            const ignoredLocal = syncStrategy === "receive-only" && decision.reason.includes("Local-only");
-            if (!ignoredRemote && !ignoredLocal) {
-              this.database.putBase(path, remoteEntry.snapshot);
+            if (localEntry && snapshotsEqual(localEntry.snapshot, remoteEntry.snapshot)) {
+              const previous = baseEntry?.snapshot;
+              const next = remoteEntry.snapshot;
+              if (!previous || previous.kind !== next.kind || previous.nid !== next.nid || previous.hash !== next.hash ||
+                previous.mtime !== next.mtime || previous.size !== next.size || previous.version !== next.version) {
+                pendingBases.push(() => this.database.putBase(path, next));
+              }
               const localSnapshot = localEntry?.snapshot;
               const remoteSnapshot = remoteEntry.snapshot;
               if (localSnapshot?.kind === "file" && remoteSnapshot.kind === "file" &&
@@ -1419,11 +1641,33 @@ export class SyncEngine {
       this.progress("plan", "正在准备同步…");
       await this.work.step(true);
     }
-    for (const candidate of baseContentCandidates) {
-      await this.work.step();
-      await this.captureLocalTextBase(candidate.path, candidate.hash);
+    if (this.replacingLocalTrees.size) {
+      for (const entry of local.values()) {
+        await this.work.step();
+        const parent = parentVaultPath(entry.path);
+        const group = this.replacingLocalTrees.get(parent) ?? new Map<string, SyncSnapshot>();
+        group.set(entry.path, entry.snapshot);
+        this.replacingLocalTrees.set(parent, group);
+      }
     }
     for (const { task, destination } of conflictUploads) await this.planConflictUploads(task, local, destination);
+    // Re-check persisted work and its derived writes after planning as well.
+    for (const task of this.pendingPlanTasks()) {
+      if (this.protectedPaths.has(task.path, true) || !permitsTask(this.direction, task)) this.discardAfterPreflight.add(task.id);
+    }
+    return async () => {
+      for (let i = 0; i < pendingBases.length; i += 100) {
+        this.throwIfCancelled();
+        this.database.transaction(() => {
+          for (const apply of pendingBases.slice(i, i + 100)) apply();
+        });
+        await this.work.step();
+      }
+      for (const candidate of baseContentCandidates) {
+        await this.work.step();
+        await this.captureLocalTextBase(candidate.path, candidate.hash);
+      }
+    };
   }
 
   /** Refresh snapshots without resetting a pending task's retry state. */
@@ -1476,7 +1720,7 @@ export class SyncEngine {
       this.enqueuePlan({ id: crypto.randomUUID(), kind: entry.snapshot.kind === "directory" ? "mkdir" : "upload",
         path: `${destination}${entry.path.slice(task.path.length)}`,
         payload: { local: { ...entry.snapshot, nid: undefined }, sourcePath: entry.sourcePath ?? entry.path,
-          derivedFrom: task.id } });
+          ...((task.payload as PlannedChange).mayMerge ? { mergeTarget: task.path } : {}), derivedFrom: task.id } });
     }
     this.database.updateTaskPayload(task.id, { ...task.payload as object, conflictPlanned: true });
   }
@@ -1515,7 +1759,8 @@ export class SyncEngine {
   private excludeSize(path: string, size: number | undefined, source: SkippedFileSource = "both"): boolean {
     const reason = fileSizeExclusion(size, this.runSettings ?? this.settings());
     if (!reason) return false;
-    this.protectedPaths.add(path, reason, source, size);
+    if (size === undefined || !Number.isSafeInteger(size) || size < 0) this.protectedPaths.add(path, reason, source);
+    else this.protectedPaths.exclude(path, reason, source, size);
     return true;
   }
 
@@ -1527,9 +1772,58 @@ export class SyncEngine {
         this.excludeSize(task.path, snapshot.size, snapshot.nid ? "remote" : "local"));
   }
 
+  /** Compare reviewed membership with the disk, including uncached files, before moving any child. */
+  private async validateLocalDeletions(tasks: SyncTask[]): Promise<SyncTask[]> {
+    const directories = new Set<string>();
+    const children = new Map<string, Map<string, SyncSnapshot>>();
+    for (const task of tasks) {
+      const { remoteDeleted, conflict, local } = this.payload(task);
+      if (task.kind !== "download" || !remoteDeleted || conflict || !local) continue;
+      if (local.kind === "directory") directories.add(task.path);
+      const parent = parentVaultPath(task.path);
+      const group = children.get(parent) ?? new Map<string, SyncSnapshot>();
+      group.set(task.path, local);
+      children.set(parent, group);
+    }
+    if (!directories.size) return tasks;
+    for (const root of directories) {
+      if (directories.has(parentVaultPath(root))) continue;
+      try {
+        if (!await this.matchesDeletionTree(root, children)) this.skipPath(root, "确认期间目录内容发生变化，已保留整个目录");
+      } catch (error) {
+        if (!(error instanceof StaleTaskError || error instanceof TaskSkippedError)) throw error;
+        this.skipPath(root, "无法确认目录内容，已保留整个目录");
+      }
+    }
+    return tasks.filter(task => !this.protectedPaths.has(task.path, true));
+  }
+
+  private async matchesDeletionTree(root: string, children: Map<string, Map<string, SyncSnapshot>>, original = root): Promise<boolean> {
+    const adapter = this.vault.adapter;
+    const folders = [root];
+    for (const path of folders) {
+      this.throwIfCancelled();
+      if ((await adapter.stat(path))?.type !== "folder") return false;
+      const expected = children.get(original + path.slice(root.length));
+      const listed = await readLocal(path, () => adapter.list(path));
+      if ((expected?.size ?? 0) !== listed.files.length + listed.folders.length) return false;
+      for (const folder of listed.folders) {
+        if (expected?.get(original + folder.slice(root.length))?.kind !== "directory") return false;
+        folders.push(folder);
+      }
+      for (const file of listed.files) {
+        const snapshot = expected?.get(original + file.slice(root.length));
+        if (!snapshot?.hash || snapshot.kind !== "file" ||
+          !snapshotsEqual(snapshot, await readLocal(file, () => this.readSnapshot(file, false)))) return false;
+      }
+    }
+    return true;
+  }
+
   private async executeChecked(task: SyncTask, execute: () => Promise<void>): Promise<void> {
     this.throwIfCancelled();
     validateTaskPath(task.path);
+    if (!permitsTask(this.direction, task)) throw new TaskSkippedError("任务与当前同步方向不符，已保留两端内容");
     const payload = task.payload as LocalRenamePayload & { sourcePath?: string };
     if (payload.destination) validateTaskPath(payload.destination);
     if (payload.sourcePath) normalizeVaultPath(payload.sourcePath);
@@ -1540,7 +1834,7 @@ export class SyncEngine {
         const listed = await this.vault.adapter.list(path);
         for (const child of [...listed.files, ...listed.folders]) {
           await this.work.step();
-          if (shouldIgnorePath(child, this.pathFilter())) this.protectedPaths.add(child, explainIgnoredPath(child, this.pathFilter()) ?? "路径过滤规则", "local");
+          if (shouldIgnorePath(child, this.pathFilter())) this.protectedPaths.exclude(child, explainIgnoredPath(child, this.pathFilter()) ?? "路径过滤规则", "local");
           else await checkLocal(child, true);
         }
       }
@@ -1555,6 +1849,13 @@ export class SyncEngine {
       this.transfers.remove(task.id);
       this.publishTransfers(true);
       throw new TaskSkippedError("文件或目录包含不参与同步的内容，已保留两端文件");
+    }
+    if (task.kind === "recycle") {
+      await this.checkRemoteTarget(task, true);
+      if (await this.vault.adapter.stat(task.path)) {
+        this.deferMutation(task.path, "本地文件已重新出现，已取消云端回收");
+        throw new TaskSkippedError("本地文件已重新出现");
+      }
     }
     this.throwIfCancelled();
     await execute();
@@ -1590,8 +1891,24 @@ export class SyncEngine {
       const destinationKey = pathKey(remoteEntry.path);
       if (!nid || claimedSources.some((prefix) => sourceKey.startsWith(prefix))) continue;
       const localEntry = local.get(sourceKey);
-      if (!localEntry || await this.destinationOccupied(local, sourceKey, destinationKey)) continue;
+      if (!localEntry || await this.destinationOccupied(local, sourceKey, destinationKey)) {
+        if (this.direction === "receive-only" && local.get(destinationKey)?.path !== remoteEntry.path) {
+          this.skipPath(baseEntry.path, "本地已单独删除或移动，暂不应用云端改名");
+          this.skipPath(remoteEntry.path, "云端改名与本地变更冲突");
+        } else if (this.direction === "receive-only" && localEntry) {
+          this.skipPath(baseEntry.path, "本地改名位置已被占用，已保留原文件");
+          this.skipPath(remoteEntry.path, "本地改名位置已被占用");
+        }
+        continue;
+      }
       const localChanged = !await this.localTreeMatchesBase(baseEntry.path, local, base);
+      if (localChanged && this.direction !== "two-way") {
+        if (this.direction === "receive-only") {
+          this.skipPath(baseEntry.path, "本地有独立修改，已保留云端改名前后的文件");
+          this.skipPath(remoteEntry.path, "云端改名与本地修改冲突");
+        }
+        continue;
+      }
 
       const task = this.enqueuePlan({
         id: crypto.randomUUID(), kind: "local-rename", path: baseEntry.path, nid,
@@ -1673,10 +1990,8 @@ export class SyncEngine {
     return relocated;
   }
 
-  private payload(task: SyncTask): { local?: SyncSnapshot; remote?: SyncSnapshot; base?: SyncSnapshot; derivedFrom?: string;
-    conflict?: boolean; remoteDeleted?: boolean; resolution?: string; syncStrategy?: SyncStrategy; conflictStrategy?: ConflictStrategy } {
-    return task.payload as { local?: SyncSnapshot; remote?: SyncSnapshot; base?: SyncSnapshot;
-      conflict?: boolean; remoteDeleted?: boolean; resolution?: string; syncStrategy?: SyncStrategy; conflictStrategy?: ConflictStrategy };
+  private payload(task: SyncTask): PlannedChange {
+    return task.payload as PlannedChange;
   }
 
   private canonicalLocalPath(path: string): string {
@@ -1962,7 +2277,41 @@ export class SyncEngine {
     }
   }
 
+  private async prepareRemoteReplacement(task: SyncTask): Promise<void> {
+    const change = this.payload(task);
+    if (!change.local || !change.remote || change.local.kind === change.remote.kind) return;
+    await this.checkRemoteTarget(task, true);
+    if (change.local.kind === "file") {
+      const current = await readLocal(task.path, () => this.readSnapshot(task.path, false));
+      if (!snapshotsEqual(current, change.local)) throw new StaleTaskError("替换前本地文件内容已变化");
+    } else if ((await this.vault.adapter.stat(task.path))?.type !== "folder") {
+      throw new StaleTaskError("替换前本地目录已变化");
+    }
+    this.throwIfCancelled();
+    const fname = this.remoteNodePath(task.path, change.remote.kind === "directory");
+    await this.api.call("File.syncRecycle", { fname, owner_qid: this.settings().ownerQid });
+    // Do not recycle again on a retry. The target must now be absent until
+    // creation succeeds. A subsequent scan will reconcile interrupted writes.
+    change.replacingRemote = true;
+    change.remote = undefined;
+    this.database.updateTaskPlan(task.id, undefined, change);
+    await this.checkpoint();
+    this.throwIfCancelled();
+  }
+
+  private async commitRemoteReplacement(task: SyncTask, nid?: string): Promise<void> {
+    const local = this.payload(task).local!;
+    const node = await this.remoteVerification?.replacement(task.path, local.kind, nid, local.hash);
+    if (!node) throw new StaleTaskError("替换后云端对象类型或内容不符，正在重新检测");
+    this.database.transaction(() => {
+      this.database.deleteBaseTree(task.path);
+      this.database.putBase(task.path, remoteSnapshot(node));
+    });
+  }
+
   private async createRemoteDirectory(task: SyncTask): Promise<void> {
+    await this.prepareRemoteReplacement(task);
+    if (this.payload(task).replacingRemote) await this.checkRemoteTarget(task);
     const path = `${joinRemotePath(this.settings().remoteRoot, task.path).replace(/\/+$/, "")}/`;
     let response: Record<string, unknown> | undefined;
     try {
@@ -1977,6 +2326,9 @@ export class SyncEngine {
           response = await this.api.call("File.mkdir", { fname: path });
         } else throw error;
       }
+    }
+    if (this.payload(task).replacingRemote) {
+      return this.commitRemoteReplacement(task, String(response?.nid ?? response?.id ?? "") || undefined);
     }
     const nid = String(response?.nid ?? response?.id ?? "") || this.database.getBase(task.path)?.nid;
     this.database.putBase(task.path, { ...this.payload(task).local!, ...(nid ? { nid } : {}) });
@@ -2033,15 +2385,15 @@ export class SyncEngine {
     const directory = this.isRemoteDirectoryTask(task);
     // Shared Android storage may report a successful case-only user rename while
     // keeping the old directory spelling. Commit it through a distinct temp name.
-    if (task.path !== payload.destination && pathKey(task.path) === pathKey(payload.destination)) {
+    if (this.direction === "two-way" && task.path !== payload.destination && pathKey(task.path) === pathKey(payload.destination)) {
       const actual = this.canonicalLocalPath(payload.destination);
       if (actual !== payload.destination && await this.vault.adapter.stat(actual)) {
         await this.renameLocalCaseOnly(actual, payload.destination, this.cachedLocalFile(actual));
         this.localPathAliases.clear();
       }
     }
-    if (await this.recoverRenameRace(task, () => this.api.call("File.rename", {
-      src_name: this.remoteNodePath(task.path, directory), new_name: this.remoteNodeName(payload.destination, directory) }))) return;
+    await this.renameRequest(task, () => this.api.call("File.rename", {
+      src_name: this.remoteNodePath(task.path, directory), new_name: this.remoteNodeName(payload.destination, directory) }));
     this.database.moveRemoteNodes(source, destination);
     this.database.moveBase(task.path, payload.destination);
   }
@@ -2068,41 +2420,35 @@ export class SyncEngine {
     const indexed = task.nid ? this.database.getRemoteNode(task.nid) : undefined;
     const directory = this.isRemoteDirectoryTask(task);
     if (indexed?.path !== intermediateRemote) {
-      if (await this.recoverRenameRace(task, () => this.api.call("File.move", {
-        src_name: this.remoteNodePath(actualVaultSource, directory), new_name: destinationDirectory }))) return;
+      await this.renameRequest(task, () => this.api.call("File.move", {
+        src_name: this.remoteNodePath(actualVaultSource, directory), new_name: destinationDirectory }));
       this.database.moveRemoteNodes(source, intermediateRemote);
       await this.checkpoint();
     }
     if (intermediate !== payload.destination) {
-      if (await this.recoverRenameRace(task, () => this.api.call("File.rename", {
-        src_name: this.remoteNodePath(intermediate, directory), new_name: this.remoteNodeName(payload.destination, directory) }))) return;
+      await this.renameRequest(task, () => this.api.call("File.rename", {
+        src_name: this.remoteNodePath(intermediate, directory), new_name: this.remoteNodeName(payload.destination, directory) }));
       this.database.moveRemoteNodes(intermediateRemote, destination);
     }
     this.database.moveBase(task.path, payload.destination);
   }
 
-  private async recoverRenameRace(task: SyncTask, execute: () => Promise<unknown>): Promise<boolean> {
-    try { await execute(); return false; }
+  private async renameRequest(task: SyncTask, execute: () => Promise<unknown>): Promise<void> {
+    try { await execute(); }
     catch (error) {
-      if (!isAlreadyDeletedRemoteError(error) || this.renameRefreshUsed) throw error;
-      this.renameRefreshUsed = true;
-      await new RemoteIndexer(this.api, this.database, this.accountKey, DEFAULT_REMOTE_PAGE_SIZE, {
+      // Another device may have renamed the same object. Route the new plan
+      // through the caller's preview and quota checks before any local change.
+      if (!isAlreadyDeletedRemoteError(error)) throw error;
+      const indexer = new RemoteIndexer(this.api, this.database, this.accountKey, DEFAULT_REMOTE_PAGE_SIZE, {
         remoteRoot: this.settings().remoteRoot, check: () => this.throwIfCancelled(), work: this.work,
-      }).rebuild();
-      const resolution = await this.renameResolution(task);
-      if (resolution === "execute") throw error;
-      if (resolution) {
-        // Persist the recovery intent before changing the local filesystem. A shutdown
-        // recovers this running task with its new local-rename executor.
-        this.database.retargetRunningRename(task.id, resolution);
-        await this.planTasks();
-        await this.checkQuota(await this.currentQuota(), this.pendingPlanTasks());
-        this.database.removeTasks([...this.discardAfterPreflight]);
-        this.discardAfterPreflight.clear();
-        await this.checkpoint();
-        await this.renameLocal(resolution);
+      });
+      await indexer.rebuild();
+      const node = task.nid && this.database.getRemoteNode(task.nid);
+      if (node) {
+        const path = remoteToVaultPath(this.settings().remoteRoot, node.path);
+        if (path === task.path || path === (task.payload as RemoteRenamePayload).intermediatePath) throw error;
       }
-      return true;
+      throw new StaleTaskError(`云端改名源已变化，正在重新检测：${task.path}`);
     }
   }
 
@@ -2147,9 +2493,11 @@ export class SyncEngine {
       () => file ? this.vault.readBinary(file) : this.vault.adapter.readBinary(task.path)));
     if (source && source.size !== stat.size) this.transfers.updatePreparing(task.id, 0, source.size);
     try {
+      await this.prepareRemoteReplacement(task);
       const response = await this.uploader.upload({ path: joinRemotePath(this.settings().remoteRoot, task.path), data: bytes, source,
         ctime: stat.ctime, mtime: stat.mtime, transferId: task.id,
         expectedHash: this.payload(task).local?.hash,
+        beforeCommit: () => this.checkRemoteTarget(task),
         check: () => this.throwIfCancelled(),
         signal: this.cancellation?.signal,
         onHashProgress: completed => {
@@ -2167,7 +2515,8 @@ export class SyncEngine {
       const snapshot = this.payload(task).local!;
       snapshot.nid = (String(response.nid ?? response.id ?? "") || snapshot.nid
         || this.payload(task).remote?.nid || this.payload(task).base?.nid || this.database.getBase(task.path)?.nid);
-      this.database.putBase(task.path, snapshot);
+      if (this.payload(task).replacingRemote) await this.commitRemoteReplacement(task, String(response.nid ?? response.id ?? "") || undefined);
+      else this.database.putBase(task.path, snapshot);
       if (snapshot.hash && mayStoreMergeBase(task.path, snapshot.size)) {
         if (bytes) this.database.putBaseContent(task.path, snapshot.hash, bytes);
         else await this.captureLocalTextBase(task.path, snapshot.hash);
@@ -2189,77 +2538,55 @@ export class SyncEngine {
     return new Uint8Array(await adapter.readBinary(path));
   }
 
-  private discardConflictChildren(parentId: string): void {
-    const children = this.database.listPendingTasks()
-      .filter(child => (child.payload as { derivedFrom?: string }).derivedFrom === parentId)
-      .map(child => child.id);
-    if (children.length) this.database.removeTasks(children);
-  }
-
-  private async resolveConflictTask(task: SyncTask, payload: ReturnType<SyncEngine["payload"]>): Promise<boolean> {
-    if (!payload.conflict || payload.remoteDeleted || payload.remote?.kind !== "file" || payload.local?.kind !== "file") return false;
-    const resolution = payload.resolution;
-    const strategy = payload.syncStrategy ?? this.runSettings?.syncStrategy ?? "two-way";
-    let baseBytes: Uint8Array | undefined;
-    if (resolution !== "local-wins" && resolution !== "remote-wins") {
-      if (!payload.base?.hash || !mayStoreMergeBase(task.path, Math.max(payload.local.size, payload.remote.size))) return false;
-      baseBytes = this.database.getBaseContent(task.path, payload.base.hash);
-      if (!baseBytes) return false;
-    }
-    const localStat = await this.vault.adapter.stat(task.path);
-    if (!localStat || localStat.type !== "file") return false;
-    const before = { size: localStat.size, mtime: localStat.mtime, ctime: localStat.ctime };
-    const localBytes = await this.readLocalBytes(task.path);
-    if (!localBytes) return false;
-    const checkLocal = () => {
-      const current = this.vault.adapter.stat(task.path);
-      return current.then(stat => {
-        if (!stat || stat.type !== "file" || stat.size !== before.size || stat.mtime !== before.mtime || stat.ctime !== before.ctime) {
-          throw new StaleTaskError(`文件在同步过程中被编辑，已重新规划：${task.path}`);
-        }
-      });
+  /** Use exactly the conditional upload the user reviewed. If merging fails,
+   * hand the verified cloud bytes to the normal conflict-copy path. */
+  private async resolveConflictTask(task: SyncTask, payload: PlannedChange): Promise<true | Uint8Array | undefined> {
+    const uploadId = this.approvedMerges.get(task.id);
+    if (!payload.mayMerge || !uploadId || this.direction !== "two-way" || !payload.base?.hash ||
+      payload.local?.kind !== "file" || payload.remote?.kind !== "file") return;
+    const copyBytes = payload.local.size;
+    const base = this.database.getBaseContent(task.path, payload.base.hash);
+    if (!base) { this.reserveMerge?.(uploadId, copyBytes); return; }
+    const local = await readLocal(task.path, () => this.readLocalBytes(task.path));
+    if (!local) { this.reserveMerge?.(uploadId, copyBytes); return; }
+    const checkLocal = async () => {
+      this.throwIfCancelled();
+      const now = await readLocal(task.path, () => this.readSnapshot(task.path, false));
+      if (!snapshotsEqual(now, payload.local)) throw new StaleTaskError("合并前本地文件发生变化");
     };
-    await checkLocal();
-    if (resolution === "local-wins") {
-      this.discardConflictChildren(task.id);
-      if (strategy === "receive-only") return true;
-      const snapshot = { ...payload.local, hash: (await cloudFileHashes(localBytes)).fileHash };
-      this.database.enqueue({ id: crypto.randomUUID(), kind: "upload", path: task.path, nid: payload.remote?.nid,
-        payload: { local: snapshot, remote: payload.remote, base: payload.base, syncStrategy: strategy, conflictStrategy: payload.conflictStrategy } });
-      return true;
+    if ((await cloudFileHashes(local)).fileHash.toLowerCase() !== payload.local.hash?.toLowerCase()) {
+      throw new StaleTaskError("合并前本地文件发生变化");
     }
-    const remoteBytes = await this.downloader.download({ path: joinRemotePath(this.settings().remoteRoot, task.path), nid: task.nid,
+    this.transfers.start(task.id);
+    const remote = await this.downloader.download({
+      path: joinRemotePath(this.settings().remoteRoot, task.path), nid: task.nid,
       check: () => this.throwIfCancelled(), signal: this.cancellation?.signal,
+      onProgress: (done, total) => this.updateTransfer(task.id, done, total),
       validateSize: size => {
         if (this.excludeSize(task.path, size, "remote")) throw new TaskSkippedError("云端文件大小不在同步范围内");
-        if (payload.remote?.size !== undefined && size !== payload.remote.size) throw new Error("云端文件在检测后已变化，请重新检测");
-      } });
-    await checkLocal();
-    if (resolution === "remote-wins") {
-      this.discardConflictChildren(task.id);
-      if (strategy === "send-only") return true;
-      const hash = (await cloudFileHashes(remoteBytes)).fileHash;
-      await this.atomicWrite(task.path, remoteBytes, payload.remote?.mtime, checkLocal);
-      this.database.putBase(task.path, { ...payload.remote, hash });
-      this.database.putBaseContent(task.path, hash, remoteBytes);
-      return true;
+        if (size !== payload.remote!.size) throw new StaleTaskError("合并前云端文件发生变化");
+      },
+    });
+    if (payload.remote.hash && (await cloudFileHashes(remote)).fileHash.toLowerCase() !== payload.remote.hash.toLowerCase()) {
+      throw new StaleTaskError("合并前云端文件发生变化");
     }
-    if (!baseBytes) return false;
-    const merged = mergeText({ base: baseBytes, local: localBytes, remote: remoteBytes });
-    if (merged.kind === "unsupported" || (merged.kind === "conflict" && resolution === "clean-merge")) return false;
-    await checkLocal();
-    const hashes = await cloudFileHashes(merged.bytes);
-    await this.atomicWrite(task.path, merged.bytes, Date.now(), checkLocal);
-    const snapshot: SyncSnapshot = { kind: "file", size: merged.bytes.length, mtime: Date.now(), hash: hashes.fileHash, nid: payload.remote?.nid };
-    this.discardConflictChildren(task.id);
-    if (strategy === "two-way" || strategy === "send-only") {
-      // Commit the baseline only after the follow-up upload succeeds.
-      this.database.enqueue({ id: crypto.randomUUID(), kind: "upload", path: task.path, nid: payload.remote?.nid,
-        payload: { local: snapshot, remote: payload.remote, base: payload.base, syncStrategy: strategy, conflictStrategy: payload.conflictStrategy } });
-    } else {
-      this.database.putBase(task.path, snapshot);
-      this.database.putBaseContent(task.path, hashes.fileHash, merged.bytes);
+    const merged = mergeText({ base, local, remote });
+    if (merged.kind === "unsupported" || (merged.kind === "conflict" && payload.resolution !== "merge-with-markers")) {
+      this.reserveMerge?.(uploadId, copyBytes);
+      return remote;
     }
+    this.reserveMerge?.(uploadId, Math.max(0, merged.bytes.length - payload.remote.size));
+    const hash = (await cloudFileHashes(merged.bytes)).fileHash;
+    const mtime = Date.now();
+    await this.atomicWrite(task.path, merged.bytes, mtime, checkLocal);
+    const snapshot: SyncSnapshot = { kind: "file", size: merged.bytes.length, mtime, hash, nid: payload.remote.nid };
+    this.database.updateTaskPlan(uploadId, payload.remote.nid, {
+      local: snapshot, remote: payload.remote, base: payload.base, derivedFrom: task.id,
+    }, task.path);
+    this.transfers.remove(uploadId);
+    this.transfers.queue(uploadId, "upload", task.path, merged.bytes.length);
+    this.transfers.complete(task.id);
+    this.publishTransfers();
     return true;
   }
 
@@ -2282,29 +2609,58 @@ export class SyncEngine {
       (before.type !== "file" || before.size !== payload.local.size || before.mtime !== payload.local.mtime)))) {
       throw new StaleTaskError(`文件在同步过程中被编辑，已重新规划：${task.path}`);
     }
-    if (!payload.local && !payload.conflict && before && payload.remote?.kind !== "directory") {
+    if (payload.local?.kind === "directory" && before?.type !== "folder" && !payload.conflict) {
+      throw new StaleTaskError("本地目录已被移动或替换");
+    }
+    if (!payload.local && !payload.conflict && before && (before.type !== "folder" || payload.remote?.kind !== "directory")) {
       throw new StaleTaskError(`文件在同步过程中被创建，已重新规划：${task.path}`);
     }
-    if (await this.resolveConflictTask(task, payload)) return;
+    const checkContent = async () => {
+      if (payload.local?.kind !== "file" || !payload.local.hash) return;
+      const current = await readLocal(task.path, () => this.readSnapshot(task.path, false));
+      if (!snapshotsEqual(payload.local, current)) throw new StaleTaskError(`写入前本地文件内容发生变化：${task.path}`);
+      this.throwIfCancelled();
+    };
+    const merged = await this.resolveConflictTask(task, payload);
+    if (merged === true) return;
     const existing = this.vault.getAbstractFileByPath(task.path);
     const existsInAdapter = Boolean(before);
     if (payload.remoteDeleted) {
-      // File timestamps can be coarse. Verify the content again before
-      // propagating a cloud deletion across a user confirmation delay.
-      if (!payload.conflict && payload.local?.kind === "file" && payload.local.hash) {
-        const current = await readLocal(task.path, () => this.readSnapshot(task.path, false));
-        if (!snapshotsEqual(payload.local, current)) throw new StaleTaskError(`删除前本地文件发生变化：${task.path}`);
-        this.throwIfCancelled();
-      }
+      await checkContent();
       if (existsInAdapter && payload.conflict) await this.preserveConflict(task.path, payload.local, task);
-      else if (existsInAdapter && existing) await this.vault.trash(existing, false);
+      else if (payload.local?.kind === "directory") {
+        if (before?.type !== "folder") throw new StaleTaskError("目录类型已变化，已保留本地内容");
+        const listed = await this.vault.adapter.list(task.path);
+        if (listed.files.length || listed.folders.length) {
+          this.skipPath(task.path, "目录中还有文件，已保留目录");
+          throw new TaskSkippedError("目录已变化");
+        }
+        try {
+          await removeEmptyLocalDirectory(this.vault.adapter, task.path, () => this.throwIfCancelled());
+        } catch (error) {
+          const code = (error as { code?: string } | null)?.code;
+          if (code !== "ENOTEMPTY" && code !== "EEXIST" && code !== "ENOTDIR" && code !== "ENOENT") throw error;
+          this.skipPath(task.path, "删除前目录发生变化，本轮已跳过");
+          throw new TaskSkippedError("目录已变化");
+        }
+      } else if (existsInAdapter && existing instanceof TFile) await this.vault.trash(existing, false);
       else if (existsInAdapter) await this.vault.adapter.trashLocal(task.path);
       this.database.deleteBase(task.path);
       return;
     }
     if (payload.remote?.kind === "directory") {
+      await checkContent();
       if (existsInAdapter && payload.conflict) await this.preserveConflict(task.path, payload.local, task);
-      if (!existsInAdapter || payload.conflict) await this.createLocalDirectory(task.path);
+      if (existsInAdapter && !payload.conflict && before?.type === "file") {
+        await this.checkRemoteTarget(task);
+        const temporary = temporarySiblingPath(task.path, "part");
+        await this.vault.adapter.mkdir(temporary);
+        try { await this.commitReplacement(task.path, temporary, "folder", checkContent); }
+        finally {
+          if (await this.vault.adapter.exists(temporary, false)) await removeEmptyLocalDirectory(this.vault.adapter, temporary);
+        }
+      } else if (!existsInAdapter || payload.conflict) await this.createLocalDirectory(task.path);
+      if ((await this.vault.adapter.stat(task.path))?.type !== "folder") throw new StaleTaskError("本地目录尚未创建");
       this.database.putBase(task.path, payload.remote);
       return;
     }
@@ -2318,6 +2674,7 @@ export class SyncEngine {
         (before.type !== after.type || before.size !== after.size || before.mtime !== after.mtime || before.ctime !== after.ctime))) {
         throw new StaleTaskError(`文件在同步过程中被编辑，已重新规划：${task.path}`);
       }
+      await checkContent();
     };
     const checkCommit = async () => {
       if (!payload.conflict) return checkTarget();
@@ -2331,14 +2688,19 @@ export class SyncEngine {
     try {
       await this.ensureFolder(task.path);
       temporary = temporarySiblingPath(task.path, "part");
-      sink = await openDesktopSink(this.vault.adapter, temporary);
+      if (!merged) sink = await openDesktopSink(this.vault.adapter, temporary);
       const input = { path: joinRemotePath(this.settings().remoteRoot, task.path), nid: task.nid,
         resume: cache,
-        onMetadata: (metadata: { hash: string; size: number }) => { downloadedHash = metadata.hash; },
+        onMetadata: (metadata: { hash: string; size: number }) => {
+          if (payload.remote?.hash && metadata.hash.toLowerCase() !== payload.remote.hash.toLowerCase()) {
+            throw new StaleTaskError("下载内容版本在检测后发生变化");
+          }
+          downloadedHash = metadata.hash;
+        },
         check: () => this.throwIfCancelled(),
         validateSize: (size: number) => {
           if (this.excludeSize(task.path, size, "remote")) throw new TaskSkippedError("云端文件大小不在同步范围内");
-          if (payload.remote && size !== payload.remote.size) throw new Error("云端文件在检测后已变化，请重新检测");
+          if (payload.remote && size !== payload.remote.size) throw new StaleTaskError("云端文件在检测后已变化，请重新检测");
         },
         onStage: (stage: "download" | "verify") => {
           this.transfers.stage(task.id, stage === "verify" ? "verifying" : "transferring");
@@ -2349,7 +2711,7 @@ export class SyncEngine {
         signal: this.cancellation?.signal };
       let bytes: Uint8Array | undefined;
       if (sink) await this.downloader.downloadTo(input, sink);
-      else bytes = await this.downloader.download(input);
+      else bytes = merged ?? await this.downloader.download(input);
       this.transfers.stage(task.id, "saving");
       this.publishTransfers();
       this.progress("save", `正在保存文件：${formatDisplayPath(task.path)}`);
@@ -2362,7 +2724,11 @@ export class SyncEngine {
         await checkTarget();
         await this.preserveConflict(task.path, payload.local, task);
       }
-      await this.commitTemporary(task.path, temporary, checkCommit);
+      if (payload.local?.kind === "directory" && !payload.conflict) {
+        await this.checkRemoteTarget(task);
+        await this.commitReplacement(task.path, temporary, "file", checkCommit);
+        this.database.deleteBaseTree(task.path);
+      } else await this.commitTemporary(task.path, temporary, checkCommit);
       temporary = undefined;
       if (payload.remote) {
         const snapshot = { ...payload.remote, hash: downloadedHash };
@@ -2387,8 +2753,9 @@ export class SyncEngine {
     }
   }
 
-  private async queueTransferProgress(): Promise<void> {
+  private async queueTransferProgress(selected: ReadonlySet<string>): Promise<void> {
     for (const task of this.database.listTransferTasks()) {
+      if (!selected.has(task.id)) continue;
       await this.work.step();
       const payload = this.payload(task);
       if (task.kind === "upload" && payload.local?.kind !== "directory") {
@@ -2542,6 +2909,38 @@ export class SyncEngine {
     } finally {
       if (await this.vault.adapter.exists(temporary, false)) await this.vault.adapter.remove(temporary);
     }
+  }
+
+  /** Swap unlike types only after the new file or folder has been staged.
+   * Recheck the old folder after moving it out of the editor's namespace. */
+  private async commitReplacement(path: string, temporary: string, kind: "file" | "folder", check: () => Promise<void>): Promise<void> {
+    const adapter = this.vault.adapter;
+    const backup = temporary + ".backup";
+    const checkTree = async (candidate: string) => {
+      if (kind === "file" && (!this.replacingLocalTrees.has(path) ||
+        !await this.matchesDeletionTree(candidate, this.replacingLocalTrees, path))) {
+        this.deferMutation(path, "待替换的本地目录内容已变化");
+        throw new TaskSkippedError("本地目录已变化");
+      }
+    };
+    await check();
+    await checkTree(path);
+    this.throwIfCancelled();
+    this.database.suppress(path, "write", undefined, Date.now() + 30_000);
+    await adapter.rename(path, backup);
+    try {
+      await checkTree(backup);
+      this.throwIfCancelled();
+      if (await adapter.exists(path, false)) throw new StaleTaskError("替换期间本地路径被占用");
+      await adapter.rename(temporary, path);
+      if ((await adapter.stat(path))?.type !== kind) throw new Error("替换后的文件类型不符，已保留原件");
+    } catch (error) {
+      if (!await adapter.exists(path, false)) await adapter.rename(backup, path);
+      else throw new Error(`替换中断，原件保留在 ${backup}`);
+      throw error;
+    }
+    try { await adapter.trashLocal(backup); }
+    catch { this.warnings.push(`原件已保留在 ${backup}，请检查本地回收站`); }
   }
 
   private async commitTemporary(path: string, temporary: string, check?: () => Promise<void>): Promise<void> {

@@ -10,9 +10,9 @@ Access Token、云盘 Token、OAuth Code 和待完成的桌面及移动授权信
 
 For three-way merging, the local `sync.sqlite` database retains the last synchronized version of eligible UTF-8 text, up to 1 MiB per file. Baselines for attachments such as images and PDFs retain metadata only. The upgrade removes old attachment contents from the baseline cache. Incomplete multi-block downloads temporarily store file blocks in `.yunpan-sync/downloads/` within the vault for resuming transfers.
 
-分块传输时，同目录的 `sync.sqlite.progress` 临时记录任务 ID、传输方向、块序号、下载块大小与摘要以及校验值，便于中断后续传。该文件不包含文件正文或授权凭据，进度合入主库后会清理。
+同目录的 `sync.sqlite.progress` 临时记录分块任务 ID、传输方向、块序号、下载块大小与摘要及校验值。移动端在主库没有其他变更时，也可在这里记录最近成功时间、各阶段耗时和数量统计。文件不含正文或授权凭据，进度合入主库后清理。待手动复核的路径保留在本地数据库中。插件分批清理较早的普通已完成任务，保留未完成任务和仍需核对的回收记录。移动端短期复用的文件状态及内容哈希仅缓存在内存中。
 
-During transfers, `sync.sqlite.progress` temporarily stores task IDs, transfer directions, block numbers, download block sizes and hashes, and a checksum in the same excluded directory. It contains no file contents or credentials. The plugin removes it after saving the progress to the main database.
+The local `sync.sqlite.progress` file temporarily records task IDs, transfer directions, block numbers, download block sizes and hashes, and a checksum. When the main database has no other changes, mobile can also store the latest successful scan time, stage timings and counts here. It contains no file contents or credentials and is cleared when merged into the main database. Paths awaiting manual review stay in the local database. The plugin trims older completed tasks in batches while retaining unfinished tasks and outstanding recycle records. The mobile scan cache keeps file metadata and hashes in memory only.
 
 插件通过业务接口传递来源标识（obsidian）、设备名称、设备 ID，以及由已持久化设备 ID 计算的 M2（32 位小写十六进制 MD5 摘要）。M2 不单独存储，在登录、凭证刷新和文件业务请求中使用同一计算方式，供后端雷达统计识别插件配置；它不是硬件指纹，也不保证不可关联。其稳定范围是现有设备 ID 对应的插件配置：同一物理设备的不同 Vault 不保证相同，复制配置会继承标识，清除配置并重新生成设备 ID 会改变标识。云盘后端记录用户授权成功及每次文件上传、获取下载地址、删除、重命名、移动和创建目录的结果，并向统计服务上报账号标识、套餐、会员状态、注册渠道、设备信息、原始已用空间，以及文件名称、可用的原始字节大小和操作结果。插件不直接连接统计服务；统计不包含文件正文或授权凭据。云盘服务的数据处理受其[隐私政策](https://www.yunpan.com/index/privateagreement)和服务条款约束。云盘容量及会员可能收费，本插件不是 Obsidian 官方 Sync 服务。
 

@@ -68,6 +68,15 @@ export async function desktopFile(adapter: DataAdapter, path: string) {
   return { fs, paths, root, target: paths.join(parent, paths.basename(candidate)) };
 }
 
+/** Some desktop adapters implement rmdir(false) with fs.rm, which rejects even
+ * empty directories. Non-recursive rmdir also protects files created after list(). */
+export async function removeEmptyLocalDirectory(adapter: DataAdapter, path: string, check?: () => void): Promise<void> {
+  const desktop = await desktopFile(adapter, path);
+  check?.();
+  if (desktop) await desktop.fs.rmdir(desktop.target);
+  else await adapter.rmdir(path, false);
+}
+
 export async function openDesktopSource(adapter: DataAdapter, path: string): Promise<BinarySource | undefined> {
   const desktop = await desktopFile(adapter, path);
   if (!desktop) return undefined;

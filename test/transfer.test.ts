@@ -5,6 +5,27 @@ import { DownloadMachine } from "../src/transfer/download.js";
 import { cloudFileHashes } from "../src/transfer/hashes.js";
 
 describe("upload state machine", () => {
+  it("guards the request that may auto-commit a duplicate after hashing", async () => {
+    const api = { call: vi.fn().mockResolvedValue({ autoCommit: 1 }) };
+    const guard = vi.fn(async () => { throw new Error("changed while hashing"); });
+    const uploader = new UploadMachine(api, vi.fn());
+    await expect(uploader.upload({ path: "/Root/a.bin", data: new Uint8Array(9), ctime: 1, mtime: 2,
+      beforeCommit: guard })).rejects.toThrow("changed while hashing");
+    expect(guard).toHaveBeenCalledOnce();
+    expect(api.call).not.toHaveBeenCalled();
+  });
+
+  it("checks the target a second time before binding a deduplicated ticket", async () => {
+    const api = { call: vi.fn().mockResolvedValue({ tk: "duplicate-ticket", autoCommit: 0 }) };
+    const guard = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error("new cloud file"));
+    const uploader = new UploadMachine(api, vi.fn());
+    await expect(uploader.upload({ path: "/Root/a.bin", data: new Uint8Array(9), ctime: 1, mtime: 2,
+      beforeCommit: guard })).rejects.toThrow("new cloud file");
+    expect(guard).toHaveBeenCalledTimes(2);
+    expect(api.call).toHaveBeenCalledOnce();
+    expect(api.call).toHaveBeenCalledWith("Sync.getUploadFileAddr", expect.anything());
+  });
+
   it("binds a server-side duplicate without contacting Store", async () => {
     const data = new Uint8Array(12).fill(5);
     const api = { call: vi.fn()
@@ -85,6 +106,11 @@ describe("upload state machine", () => {
     const input = { path: "/Root/a.bin", data, ctime: 1, mtime: 2, transferId: "small-task" };
 
     await expect(uploader.upload(input)).rejects.toThrow("binding offline");
+    expect(session?.finalTicket).toBe("small-final");
+    const beforeCommit = vi.fn(async () => { throw new Error("cloud path changed"); });
+    await expect(uploader.upload({ ...input, beforeCommit })).rejects.toThrow("cloud path changed");
+    expect(beforeCommit).toHaveBeenCalledOnce();
+    expect(api.call).toHaveBeenCalledTimes(2);
     expect(session?.finalTicket).toBe("small-final");
     await expect(uploader.upload(input)).resolves.toMatchObject({ nid: "9" });
     expect(store.callJson).toHaveBeenCalledTimes(1);

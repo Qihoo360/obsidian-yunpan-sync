@@ -6,7 +6,8 @@ import type { SyncTask } from "../storage/database.js";
 import { isSuccessfulSyncMessage, SYNC_UNCHANGED_MESSAGE } from "../sync/outcome.js";
 import { classifySyncError } from "../sync/error-guidance.js";
 import { WindowsPathError } from "../domain/paths.js";
-import { failedTaskPresentation, taskOperationLabel } from "./task-presentation.js";
+import { authorizedSelection, requiresExplicitReview, type PlannedChange } from "../sync/task-policy.js";
+import { failedTaskPresentation, taskActionLabel } from "./task-presentation.js";
 import { pageItems, renderPager } from "./list-page.js";
 import { TransferList } from "./transfer-list.js";
 import { SkippedFilesList } from "./skipped-files.js";
@@ -439,7 +440,9 @@ export class SyncProgressModal extends Modal {
           "aria-valuemin": "0", "aria-valuemax": "100", "aria-valuenow": String(percent), "aria-label": "同步总进度" } });
         bar.createDiv({ cls: "yunpan-sync-modal-progress-fill" }).style.width = `${percent}%`;
       }
-      const quantity = `已完成 ${operationCompleted} / ${operationTotal} 项`;
+      const { phase, message, completed } = this.owner.currentStatus;
+      const quantity = phase === "idle" && isSuccessfulSyncMessage(message) && completed !== undefined
+        ? `本轮已处理 ${completed} 项` : `已完成 ${operationCompleted} / ${operationTotal} 项`;
       const bytes = summary.totalBytes > 0 ? ` · ${formatBytes(summary.completedBytes)} / ${formatBytes(summary.totalBytes)}` : "";
       panel.createDiv({ text: `${quantity}${bytes}`, cls: "yunpan-sync-total-detail" });
     } else body.createDiv({ text: this.owner.currentStatus.message, cls: "yunpan-sync-total-detail" });
@@ -558,8 +561,13 @@ export class SyncTaskPreviewModal extends Modal {
     this.modalEl.addClass("yunpan-sync-modal", "yunpan-sync-task-modal");
     this.contentEl.empty();
     this.contentEl.createEl("h2", { text: this.initial ? "确认首次同步" : "同步任务列表" });
-    if (this.initial) this.contentEl.createEl("p", {
-      text: `当前笔记库将与云端 ${this.remoteRoot} ${this.strategyDescription()}。覆盖策略会删除另一侧多出的文件，请确认任务列表中的删除范围。10 秒后将按当前勾选项自动开始；不想同步请点击取消。`,
+    const review = this.tasks.some(requiresExplicitReview);
+    const autoStart = this.initial && !review;
+    const summary = `当前笔记库将与云端 ${this.remoteRoot} ${this.strategyDescription()}。`;
+    const description = this.contentEl.createEl("p", {
+      text: summary + (review ? "本次涉及删除、覆盖、改名或冲突处理，请核对后点击继续。关联的冲突任务需一起选择，取消子项会取消上级目录的删除。"
+        : autoStart ? "10 秒后自动开始。搜索、翻页或调整勾选后，需点击继续。"
+        : "请勾选要执行的任务。新建目录时，请先勾选父目录。"),
       cls: "setting-item-description yunpan-sync-task-description",
     });
     const toolbar = this.contentEl.createDiv({ cls: "yunpan-sync-task-toolbar" });
@@ -571,7 +579,32 @@ export class SyncTaskPreviewModal extends Modal {
     const continueButton = footer.createEl("button", { cls: "mod-cta" });
     footer.createEl("button", { text: "取消" }).addEventListener("click", () => this.finish(undefined));
 
-    let remaining = this.initial ? 10 : undefined;
+    let remaining = autoStart ? 10 : undefined;
+    const pauseCountdown = () => {
+      if (remaining === undefined) return;
+      if (this.countdownTimer !== undefined) window.clearInterval(this.countdownTimer);
+      this.countdownTimer = undefined;
+      description.setText(summary + "已停止倒计时。请核对勾选项后点击继续，或点击取消退出。");
+      remaining = undefined;
+    };
+    const conflicts = new Set(this.tasks.filter(t => (t.payload as PlannedChange).conflict).map(t => t.id));
+    const select = (rows: readonly SyncTask[], checked: boolean) => {
+      const groups = new Set<string>();
+      for (const task of rows) {
+        if (!checked) { this.selected.delete(task.id); continue; }
+        this.selected.add(task.id);
+        const owner = (task.payload as PlannedChange).derivedFrom ?? task.id;
+        if (conflicts.has(owner)) groups.add(owner);
+      }
+      if (groups.size) for (const task of this.tasks) {
+        if (groups.has(task.id) || groups.has((task.payload as PlannedChange).derivedFrom ?? "")) this.selected.add(task.id);
+      }
+      this.selected = authorizedSelection(this.tasks, this.selected);
+      pauseCountdown();
+      if (checked && rows.some(row => !this.selected.has(row.id))) {
+        description.setText(summary + "部分操作缺少关联任务。请先勾选要新建的父目录，或勾选要删除的全部子项。");
+      }
+    };
     const updateContinueButton = () => {
       continueButton.setText(`继续 (${this.selected.size})${remaining === undefined ? "" : ` · ${remaining}s 后自动确认`}`);
       continueButton.disabled = this.tasks.length > 0 && this.selected.size === 0;
@@ -582,14 +615,17 @@ export class SyncTaskPreviewModal extends Modal {
       updateContinueButton();
       table.empty();
       const query = search.value.trim().toLocaleLowerCase("zh-CN");
-      const visible = this.tasks.filter((item) => !query || item.path.toLocaleLowerCase("zh-CN").includes(query));
+      const visible = this.tasks.filter(item => {
+        const change = item.payload as PlannedChange;
+        return !query || [item.path, change.destination, change.mergeTarget].some(path => path?.toLocaleLowerCase("zh-CN").includes(query));
+      });
       const header = table.createDiv({ cls: "yunpan-sync-task-row yunpan-sync-task-header" });
-      const selectAll = header.createEl("input", { type: "checkbox" });
+      const selectAll = header.createEl("input", { type: "checkbox", attr: { "aria-label": "选择全部匹配任务" } });
       const selectedVisible = visible.filter((task) => this.selected.has(task.id)).length;
       selectAll.checked = visible.length > 0 && selectedVisible === visible.length;
       selectAll.indeterminate = selectedVisible > 0 && selectedVisible < visible.length;
       selectAll.addEventListener("change", () => {
-        for (const task of visible) selectAll.checked ? this.selected.add(task.id) : this.selected.delete(task.id);
+        select(visible, selectAll.checked);
         render();
       });
       header.createSpan({ text: "操作" });
@@ -598,36 +634,37 @@ export class SyncTaskPreviewModal extends Modal {
       const page = pageItems(visible, this.page);
       this.page = page.page;
       pagination.empty();
-      renderPager(pagination, page.page, page.pages, value => { this.page = value; render(); });
+      renderPager(pagination, page.page, page.pages, value => { pauseCountdown(); this.page = value; render(); });
       for (const task of page.items) {
         const row = table.createDiv({ cls: "yunpan-sync-task-row" });
-        const checkbox = row.createEl("input", { type: "checkbox" });
+        const action = taskActionLabel(task);
+        const checkbox = row.createEl("input", { type: "checkbox", attr: { "aria-label": `${action} ${task.path}` } });
         checkbox.checked = this.selected.has(task.id);
-        checkbox.addEventListener("change", () => { checkbox.checked ? this.selected.add(task.id) : this.selected.delete(task.id); render(); });
-        const payload = task.payload as { conflict?: boolean; remoteDeleted?: boolean; local?: unknown };
-        const conflict = Boolean(payload.conflict);
-        const destination = (task.payload as { destination?: unknown }).destination;
-        const remotePath = task.kind === "local-rename" && typeof destination === "string" ? destination : task.path;
-        const operation = !conflict ? taskOperationLabel(task.kind) : !payload.local ? "获取云端版本"
-          : payload.remoteDeleted ? "保留本地副本并上传" : "保留本地副本并获取云端版本";
-        row.createSpan({ text: operation, cls: "yunpan-sync-task-action" });
-        const remoteFullPath = `${this.remoteRoot.replace(/\/$/, "")}/${remotePath}`;
-        row.createSpan({ text: formatDisplayPath(task.path), cls: "yunpan-sync-task-path", attr: pathDisplayAttributes(task.path) });
+        checkbox.addEventListener("change", () => { select([task], checkbox.checked); render(); });
+        const change = task.payload as PlannedChange;
+        const absolute = (path: string) => `${this.remoteRoot.replace(/\/$/, "")}/${path}`;
+        const remoteFullPath = change.mergeTarget ? `${absolute(change.mergeTarget)} 或 ${absolute(task.path)}`
+          : change.destination && task.kind !== "local-rename" ? `${absolute(task.path)} → ${absolute(change.destination)}`
+          : absolute(change.destination ?? task.path);
+        const localPath = change.destination && task.kind === "local-rename" ? `${task.path} → ${change.destination}` : task.path;
+        row.createSpan({ text: action, cls: "yunpan-sync-task-action" });
+        row.createSpan({ text: formatDisplayPath(localPath), cls: "yunpan-sync-task-path", attr: pathDisplayAttributes(localPath) });
         row.createSpan({ text: formatDisplayPath(remoteFullPath), cls: "yunpan-sync-task-remote", attr: pathDisplayAttributes(remoteFullPath) });
       }
     };
     search.addEventListener("input", () => {
+      pauseCountdown();
+      updateContinueButton();
       if (this.searchTimer) window.clearTimeout(this.searchTimer);
       this.searchTimer = window.setTimeout(() => { this.page = 0; render(); }, 150);
     });
     continueButton.addEventListener("click", () => this.finish(new Set(this.selected)));
     render();
-    if (this.initial) this.countdownTimer = window.setInterval(() => {
+    if (autoStart) this.countdownTimer = window.setInterval(() => {
       remaining = Math.max(0, remaining! - 1);
       updateContinueButton();
       if (remaining === 0) {
-        // Empty vaults can be confirmed too. An explicitly empty selection
-        // cancels the run rather than transferring any unselected files.
+        // Only untouched, non-destructive initial plans can reach this point.
         this.finish(new Set(this.selected));
       }
     }, 1000);

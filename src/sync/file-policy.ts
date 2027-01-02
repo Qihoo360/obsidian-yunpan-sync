@@ -13,7 +13,7 @@ export class TaskSkippedError extends Error {
 }
 
 export type SkippedFileSource = "local" | "remote" | "both";
-export interface SkippedFile { path: string; reason: string; source: SkippedFileSource; size?: number; canIgnore?: boolean }
+export interface SkippedFile { path: string; reason: string; source: SkippedFileSource; size?: number; canIgnore?: boolean; excludedByRule?: true }
 
 /** A blocked subtree also protects ancestors from recursive deletion/rename. */
 export class ProtectedPaths {
@@ -21,7 +21,10 @@ export class ProtectedPaths {
   private protectedKeys = new Set<string>();
   private ancestors = new Set<string>();
   private key(path: string): string { return path.normalize("NFC").toLocaleLowerCase("en-US").replace(/\/+$/, ""); }
-  add(path: string, reason: string, source: SkippedFileSource = "local", size?: number): void {
+  exclude(path: string, reason: string, source: SkippedFileSource, size?: number): void {
+    this.add(path, reason, source, size, true);
+  }
+  add(path: string, reason: string, source: SkippedFileSource = "local", size?: number, byRule = false): void {
     const key = this.key(path);
     // The vault root is an internal ancestor, never a user-visible skipped item.
     if (!key) return;
@@ -32,8 +35,9 @@ export class ProtectedPaths {
       const reasons = new Set([existing.reason, reason].filter(Boolean));
       const mergedSize = existing.size ?? validSize;
       this.paths.set(key, { path: existing.path, reason: [...reasons].join("；"), source: mergedSource,
+        ...(byRule && existing.excludedByRule ? { excludedByRule: true } : {}),
         ...(mergedSize === undefined ? {} : { size: mergedSize }), ...(existing.canIgnore ? { canIgnore: true } : {}) });
-    } else this.paths.set(key, { path, reason, source,
+    } else this.paths.set(key, { path, reason, source, ...(byRule ? { excludedByRule: true } : {}),
       ...(validSize === undefined ? {} : { size: validSize }) });
     this.protect(path);
   }

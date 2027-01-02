@@ -99,7 +99,8 @@ describe("bound-directory cloud index", () => {
     expect(requests).toEqual([1, 2, 1, 2, 1, 2, 1, 2]);
     expect(db.getRemoteNodes().map(node => node.nid).sort()).toEqual(["f1", "f2"]);
     expect(indexer.failures).toEqual([]);
-    expect(db.getCursor("account")?.snapshotComplete).toBe(true);
+    expect(indexer.uncertainDirectories.size).toBe(1);
+    expect(db.getCursor("account")?.snapshotComplete).toBe(false);
     db.close();
   });
 

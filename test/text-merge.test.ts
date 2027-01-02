@@ -47,3 +47,23 @@ describe("text merge", () => {
     expect(mergeText({ base: new Uint8Array([0]), local: bytes("x"), remote: bytes("y") }).kind).toBe("unsupported");
   });
 });
+
+describe("overlapping diff3 ranges", () => {
+  it.each([true, false])("keeps unchanged lines inside a conflict on either side (local=%s)", local => {
+    const partial = "left-A\nB\nleft-C\n";
+    const rewrite = "right-ABC\n";
+    const a = local ? partial : rewrite, b = local ? rewrite : partial;
+    const result = mergeText({ base: bytes("A\nB\nC\nD\n"), local: bytes(a + "D\n"), remote: bytes(b + "D\n") });
+    expect(result.kind).toBe("conflict");
+    if (result.kind === "conflict") expect(text(result.bytes)).toBe(
+      "<<<<<<< LOCAL\n" + a + "=======\n" + b + ">>>>>>> REMOTE\nD\n");
+  });
+
+  it("walks transitive overlaps in both directions, retaining unedited context", () => {
+    const left = "A1\nC\nD1\nG\nH1\n", right = "A\nB1\nE\nF1\nH\n";
+    const result = mergeText({ base: bytes("A\nB\nC\nD\nE\nF\nG\nH\n"), local: bytes(left), remote: bytes(right) });
+    expect(result.kind).toBe("conflict");
+    if (result.kind === "conflict") expect(text(result.bytes)).toBe(
+      "<<<<<<< LOCAL\nA1\nC\nD1\nG\n=======\nA\nB1\nE\nF1\n>>>>>>> REMOTE\nH1\n");
+  });
+});

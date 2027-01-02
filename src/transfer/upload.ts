@@ -18,6 +18,7 @@ export interface UploadInput {
   transferId?: string;
   onProgress?: (completedBytes: number, totalBytes: number) => void;
   check?: () => void;
+  beforeCommit?: () => Promise<void>;
   onHashProgress?: (completedBytes: number) => void;
   expectedHash?: string;
   signal?: AbortSignal;
@@ -63,18 +64,31 @@ export class UploadMachine {
       throw new StaleTaskError(`Local file changed since sync planning: ${input.path}`);
     }
     const check = async () => { input.check?.(); await source.assertUnchanged(); };
-    await check();
+    const guard = async () => {
+      await check();
+      if (!input.beforeCommit) return;
+      await input.beforeCommit();
+      await check();
+    };
+    const commit = async (ticket: string) => {
+      await guard();
+      return this.api.call<Record<string, unknown>>("Sync.addFile", {
+        tk: ticket, is_createdir: 1, detail: 1, owner_qid: this.ownerQid(), fname: input.path, fsize: size,
+      });
+    };
     const saved = input.transferId ? this.progress?.getTransferSession(input.transferId) : undefined;
     if (saved && saved.fileHash !== hashes.fileHash && input.transferId) this.progress?.clearTransfer(input.transferId);
     if (saved?.fileHash === hashes.fileHash && saved.finalTicket) {
-      const result = await this.api.call<Record<string, unknown>>("Sync.addFile", {
-        tk: saved.finalTicket, is_createdir: 1, detail: 1, owner_qid: this.ownerQid(), fname: input.path, fsize: size,
-      });
+      const result = await commit(saved.finalTicket);
       this.progress?.clearTransfer(input.transferId!);
       await this.persistProgress();
       input.onProgress?.(size, size);
       return result;
     }
+    // A duplicate may be committed by getUploadFileAddr itself. A resumed
+    // session already has its address, but binding its ticket still needs a guard.
+    if (saved?.fileHash === hashes.fileHash) await check();
+    else await guard();
     const preflight: UploadPreflight = saved?.fileHash === hashes.fileHash
       ? { http: saved.endpoint, tk: saved.ticket }
       : await this.api.call<UploadPreflight>("Sync.getUploadFileAddr", {
@@ -95,10 +109,7 @@ export class UploadMachine {
       if (input.transferId) this.progress?.saveTransferSession(input.transferId,
         { tid: "", endpoint: "", ticket, fileHash: hashes.fileHash, finalTicket: ticket });
       await this.persistProgress();
-      await check();
-      const result = await this.api.call<Record<string, unknown>>("Sync.addFile", {
-        tk: ticket, is_createdir: 1, detail: 1, owner_qid: this.ownerQid(), fname: input.path, fsize: size,
-      });
+      const result = await commit(ticket);
       if (input.transferId) this.progress?.clearTransfer(input.transferId);
       await this.persistProgress();
       input.onProgress?.(size, size);
@@ -155,10 +166,7 @@ export class UploadMachine {
       await this.persistProgress();
     }
     if (!ticket) throw new Error("Upload did not return a ticket");
-    await check();
-    const result = await this.api.call<Record<string, unknown>>("Sync.addFile", {
-      tk: ticket, is_createdir: 1, detail: 1, owner_qid: this.ownerQid(), fname: input.path, fsize: size,
-    });
+    const result = await commit(ticket);
     if (input.transferId) this.progress?.clearTransfer(input.transferId);
     await this.persistProgress();
     return result;

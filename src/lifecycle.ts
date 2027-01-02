@@ -35,8 +35,13 @@ export class PluginLifecycleTimers {
     this.pollingId = interval === undefined ? undefined : this.timers.setInterval(callback, interval);
   }
 
-  debounce(delay: number, callback: () => void): void {
+  cancelDebounce(): void {
     if (this.debounceId !== undefined) this.timers.clearTimeout(this.debounceId);
+    this.debounceId = undefined;
+  }
+
+  debounce(delay: number, callback: () => void): void {
+    this.cancelDebounce();
     this.debounceId = this.timers.setTimeout(() => {
       this.debounceId = undefined;
       callback();
@@ -44,9 +49,8 @@ export class PluginLifecycleTimers {
   }
 
   dispose(): void {
-    if (this.debounceId !== undefined) this.timers.clearTimeout(this.debounceId);
+    this.cancelDebounce();
     if (this.pollingId !== undefined) this.timers.clearInterval(this.pollingId);
-    this.debounceId = undefined;
     this.pollingId = undefined;
   }
 }

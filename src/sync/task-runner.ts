@@ -41,7 +41,7 @@ export interface TaskRunnerOptions {
   onRetryWait?: (until: number) => void;
   taskIds?: readonly string[];
   onTaskSettled?: (task: SyncTask, outcome: "completed" | "skipped") => void;
-  onStale?: (task: SyncTask, error: StaleTaskError) => void;
+  onStale?: (task: SyncTask, error: StaleTaskError) => "skip" | "replan";
   onCloudUnavailable?: (task: SyncTask, error: CloudIdentityUnavailableError) => void;
 }
 
@@ -157,12 +157,14 @@ export class TaskRunner {
         this.storageError = failure;
         throw failure;
       }
+      if (error instanceof StaleTaskError && this.options.onStale?.(task, error) === "skip") {
+        error = new TaskSkippedError(error.message);
+      }
       if (error instanceof StaleTaskError) {
         // A stale snapshot is recoverable. Leave the task queued for the next
         // scan, stop this batch, and never turn it into a permanent failure.
         this.database.deferTask(task.id, error.message);
         this.stopped = true;
-        this.options.onStale?.(task, error);
         await this.checkpoint();
         return true;
       }
@@ -249,8 +251,12 @@ export class TaskRunner {
     return processed - (this.skipped - skippedBefore);
   }
 
-  assertSettled(): void {
-    const { queued, failed } = this.database.taskCounts();
+  assertSettled(selected?: ReadonlySet<string>): void {
+    const remaining = selected && this.database.listPendingTasks().filter(task => selected.has(task.id));
+    const { queued, failed } = remaining ? {
+      queued: remaining.filter(task => task.state !== "failed").length,
+      failed: remaining.filter(task => task.state === "failed").length,
+    } : this.database.taskCounts();
     if (failed > 0) throw new Error(`${failed} sync task${failed === 1 ? "" : "s"} failed`);
     if (queued > 0) throw new Error(`${queued} sync task${queued === 1 ? " is" : "s are"} still queued`);
   }
